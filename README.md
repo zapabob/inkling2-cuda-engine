@@ -4,11 +4,17 @@ Inkling2 is a native C++20 and CUDA 13.5 runtime for SC117 Inkling-2-Mini `.stra
 
 Expert weights can reside in VRAM, page-locked host memory or a direct-I/O file. Windows uses overlapped file reads. Linux uses `O_DIRECT` and `io_uring` where supported, with checked buffered reads available for USB filesystems.
 
-## Build and test
+## Select a context window
 
-Use `serve-token-ids MODEL --context 131072` or `generate-token-ids MODEL --context 131072` to select a 131,072-token window, including reserved output. Omitting the flag preserves the 4,096-token CLI default. The model manifest must support the selected length. The desktop automatically sizes its worker to fit the conversation.
+Use `serve-token-ids MODEL --context 131072` for a resident worker or `generate-token-ids MODEL --context 131072` for one request. The limit includes the formatted prompt and reserved output. Omitting the flag selects 4,096 tokens. The model manifest must support the selected length. In Inkling2 Desktop, **Context → Auto** sizes the worker for the current conversation. Choose **131,072 tokens** to request that capacity immediately.
 
 SC117 has 48 logical layer visits. Each of the 40 sliding-window visits keeps up to 1,024 positions in a circular K8/V8 cache. The eight global visits keep every position in the selected context. At 131,072 positions the KV buffers and scales use 2,301,100,032 bytes. Weights, staging, activations and CUDA allocations are additional. The CUDA suite probes global attention at the last supported position and local attention after the circular cache wraps.
+
+### Hardware checks for this revision
+
+On Windows with an RTX 5060 Ti 16 GB, the CUDA boundary tests passed. A resident SQ-10 worker loaded with `--context 131072`, answered the short reference prompts and stopped at the expected token. The paired Windows installation and release require the same qualification on SQ-15 and SQ-20. Full-window document recall and throughput remain unmeasured.
+
+## Build and test
 
 Use CUDA Toolkit 13.5, an `sm_120a` GPU and driver, CMake 3.28 or newer, Ninja and a C++20 compiler. On Windows, run from the x64 Visual Studio Developer PowerShell. Start a release qualification in a fresh build directory. Linux also needs the OpenSSL 3 and liburing development packages. Both platforms load the Zstandard runtime when opening a `.strata` model.
 
@@ -29,8 +35,9 @@ suite below additionally checks CUDA execution and generation with the original 
 From the [Inkling2-OS checkout](https://github.com/zapabob/inkling2-os), run
 `scripts/qualify-native-pair.ps1 -WindowsOnly` against this engine checkout and all three
 SC117 model files. Each model must return the reference token and stop, both in a fresh
-process and after an intervening request to a resident worker. After the engine and OS suites
-pass, commit and push both tested trees. Use the OS promotion script with `-Stage Install`
+process and after an intervening request to a resident worker. Main branch CI builds the
+candidate. A completed three-model qualification binds that source to the Windows archives.
+Use the OS promotion script with `-Stage Install`
 to install the tested binaries over the local pair and retain the previous copies.
 After verifying chat on the installed port, run `-Stage Publish` with a fresh Windows tag
 to publish the matching engine and console archives. The model weights are supplied locally.
@@ -54,7 +61,7 @@ inkling2-engine bench /path/to/model.strata 16
 inkling2-engine bench-tc
 ```
 
-For applications, `generate-token-ids` accepts a tab-separated line containing the token limit, comma-separated stop IDs and comma-separated prompt IDs. It returns the finish reason and generated IDs. Inkling2-OS uses the model’s own template and matching tokenizer on both sides of that protocol. The current adapter uses a 4,096-token context. Long-context and physical Linux inference require their own validation.
+For applications, `generate-token-ids` accepts a tab-separated line containing the output token limit, comma-separated stop IDs and comma-separated prompt IDs. It returns the finish reason and generated IDs. Inkling2-OS applies the model’s chat template and tokenizer before passing IDs to this process. Physical Linux generation still needs a hardware run.
 
 ## Licence
 
