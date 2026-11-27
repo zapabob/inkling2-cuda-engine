@@ -854,7 +854,8 @@ __global__ void kernel_gqa_decode_k8v8(const float* __restrict__ q,
     const float* vs_head = v_scale_cache + static_cast<size_t>(kvh) * max_seq;
 
     for (int t = start_pos; t < seq_len; ++t) {
-        const float k_val = static_cast<float>(kc_head[static_cast<size_t>(t) * head_dim + d]) * ks_head[t];
+        const int slot = window_size > 0 ? t % max_seq : t;
+        const float k_val = static_cast<float>(kc_head[static_cast<size_t>(slot) * head_dim + d]) * ks_head[slot];
         float dot = warp_reduce_sum(qv * k_val);
         if (lane == 0) sq[wid] = dot;
         __syncthreads();
@@ -868,7 +869,7 @@ __global__ void kernel_gqa_decode_k8v8(const float* __restrict__ q,
         const float exp_cur = expf(score - m_new);
         l_i = l_i * exp_old + exp_cur;
 
-        const float v_val = static_cast<float>(vc_head[static_cast<size_t>(t) * head_dim + d]) * vs_head[t];
+        const float v_val = static_cast<float>(vc_head[static_cast<size_t>(slot) * head_dim + d]) * vs_head[slot];
         o_i = o_i * exp_old + exp_cur * v_val;
         m_i = m_new;
     }

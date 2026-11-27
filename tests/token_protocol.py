@@ -23,7 +23,14 @@ def main() -> None:
             )
             if (result.returncode, result.stdout) != (code, reply):
                 raise SystemExit(f"{command} returned {result.returncode}, {result.stdout!r}: {result.stderr}")
-    print(f"Passed {len(cases)} native token protocol checks")
+        for count, expected in [(131071, 2), (131072, 1)]:
+            # An accepted frame reaches the deliberately absent model (load error 2).
+            request = "1\t1\t" + ",".join(["199999"] * count) + "\n"
+            result = subprocess.run([str(engine), "serve-token-ids", str(model), "--context", "131072"],
+                                    input=request, text=True, capture_output=True, timeout=30, check=False)
+            if (result.returncode, result.stdout) != (expected, f"error\t{expected}\n"):
+                raise SystemExit(f"Wrong result at {count} input tokens: {result.returncode}, {result.stdout!r}")
+    print(f"Passed {len(cases) + 2} native token protocol checks")
 
 
 if __name__ == "__main__":

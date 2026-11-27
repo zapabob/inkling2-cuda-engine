@@ -6,6 +6,10 @@ Expert weights can reside in VRAM, page-locked host memory or a direct-I/O file.
 
 ## Build and test
 
+Use `serve-token-ids MODEL --context 131072` or `generate-token-ids MODEL --context 131072` to select a 131,072-token window, including reserved output. Omitting the flag preserves the 4,096-token CLI default. The model manifest must support the selected length. The desktop automatically sizes its worker to fit the conversation.
+
+SC117 has 48 logical layer visits. Each of the 40 sliding-window visits keeps up to 1,024 positions in a circular K8/V8 cache. The eight global visits keep every position in the selected context. At 131,072 positions the KV buffers and scales use 2,301,100,032 bytes. Weights, staging, activations and CUDA allocations are additional. The CUDA suite probes global attention at the last supported position and local attention after the circular cache wraps.
+
 Use CUDA Toolkit 13.5, an `sm_120a` GPU and driver, CMake 3.28 or newer, Ninja and a C++20 compiler. On Windows, run from the x64 Visual Studio Developer PowerShell. Start a release qualification in a fresh build directory. Linux also needs the OpenSSL 3 and liburing development packages. Both platforms load the Zstandard runtime when opening a `.strata` model.
 
 ```sh

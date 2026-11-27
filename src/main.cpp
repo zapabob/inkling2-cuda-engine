@@ -48,7 +48,7 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     const auto first = fields.find('\t');
     int max_new;
     if (first == std::string_view::npos || !parse_nonnegative(fields.substr(0, first), max_new)
-        || max_new < 1 || max_new > 128) return 1;
+        || max_new < 1 || max_new > 128 || max_new >= opts.max_seq_len) return 1;
     fields.remove_prefix(first + 1);
     const auto second = fields.find('\t');
     std::vector<int> stop_ids, input_ids;
@@ -87,16 +87,18 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     return std::cout ? 0 : 4;
 }
 
-int generate_from_token_ids(const char* path, bool resident) {
+int generate_from_token_ids(const char* path, bool resident, int context) {
     inkling2::EngineOptions opts{};
     opts.strata_path = path;
+    opts.max_seq_len = context;
     inkling2::Inkling2Engine engine;
     bool loaded = false;
     do {
         std::string line;
         for (int c; (c = std::cin.get()) != '\n';) {
             if (c == EOF) return resident && line.empty() && std::cin.eof() ? 0 : 1;
-            if (line.size() >= 49152) return 1;
+            // Up to six decimal digits and a comma per vocabulary ID, plus the header.
+            if (line.size() >= std::max(size_t{49152}, static_cast<size_t>(context) * 7 + 128)) return 1;
             line.push_back(static_cast<char>(c));
         }
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -128,8 +130,11 @@ int main(int argc, char** argv) {
 
     const std::string cmd = argv[1];
 
-    if ((cmd == "generate-token-ids" || cmd == "serve-token-ids") && argc == 3) {
-        return generate_from_token_ids(argv[2], cmd == "serve-token-ids");
+    if ((cmd == "generate-token-ids" || cmd == "serve-token-ids") && (argc == 3 || argc == 5)) {
+        int context = inkling2::EngineOptions{}.max_seq_len;
+        if (argc == 5 && (std::string_view(argv[3]) != "--context" ||
+            !parse_nonnegative(argv[4], context) || context < 1 || context > inkling2::EngineOptions::max_supported_context)) return 1;
+        return generate_from_token_ids(argv[2], cmd == "serve-token-ids", context);
     }
 
     if (cmd == "bench-tc") {

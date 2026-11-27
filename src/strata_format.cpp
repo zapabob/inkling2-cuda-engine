@@ -364,6 +364,7 @@ bool StrataFile::parse_manifest_json(const std::string& j) {
     extract_json_int(j, "d_rel", config_.d_rel, base);
     extract_json_int(j, "rel_extent", config_.rel_extent, base);
     extract_json_int(j, "sliding_window_size", config_.sliding_window_size, base);
+    extract_json_int(j, "model_max_length", config_.model_max_length, base);
     extract_json_int(j, "sconv_kernel_size", config_.sconv_kernel_size, base);
     extract_json_int(j, "n_layers_per_attn_res_block", config_.n_layers_per_attn_res_block, base);
     extract_json_int(j, "n_routed_experts", config_.n_routed_experts, base);

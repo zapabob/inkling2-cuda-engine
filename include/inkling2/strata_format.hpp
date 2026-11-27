@@ -68,6 +68,7 @@ struct Inkling2Config {
     int d_rel = 16;
     int rel_extent = 1024;
     int sliding_window_size = 1024;
+    int model_max_length = 4096; // Older manifests retain the original supported length.
     int sconv_kernel_size = 4;
     int n_layers_per_attn_res_block = 6;
     int n_routed_experts = 128;

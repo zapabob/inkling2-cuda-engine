@@ -14,6 +14,7 @@
 namespace inkling2 {
 
 struct EngineOptions {
+    static constexpr int max_supported_context = 131072;
     std::string strata_path;
     int max_seq_len = 4096;
     size_t vram_reserve_mib = 1536;
@@ -107,6 +108,8 @@ private:
     StrataFile file_;
     TieredExpertCache expert_cache_;
     EngineOptions opts_{};
+    // Prefix offsets in positions, one entry per logical visit plus an end sentinel.
+    std::vector<size_t> kv_offsets_;
 
     // Contiguous VRAM slab holding Section 0 (trunk tensors)
     uint8_t* d_trunk_slab_ = nullptr;

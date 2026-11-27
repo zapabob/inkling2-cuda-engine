@@ -72,6 +72,39 @@ constexpr bool strata_codec_reference() {
 }
 static_assert(strata_codec_reference());
 
+// Probe the final logical positions directly. The global probe must read position
+// zero. The local probe uses a relative bias to distinguish wrapped physical slots.
+bool test_context_boundary(bool local) {
+    constexpr int context = 131072, dim = 128;
+    const int capacity = local ? 1024 : context;
+    const int length = local ? context - 1 : context;
+    const size_t bytes = static_cast<size_t>(capacity) * dim;
+    int8_t *keys = nullptr, *values = nullptr;
+    float *scales = nullptr, *query = nullptr, *out = nullptr, *bias = nullptr;
+    bool ok = cudaMalloc(&keys, bytes) == cudaSuccess && cudaMalloc(&values, bytes) == cudaSuccess &&
+              cudaMalloc(&scales, capacity * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&query, dim * sizeof(float)) == cudaSuccess && cudaMalloc(&out, dim * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&bias, sizeof(float)) == cudaSuccess;
+    float result[dim]{};
+    std::vector<float> ones(capacity, 1.0f);
+    const float last_bias = 20.0f;
+    if (ok) ok = cudaMemset(keys, 0, bytes) == cudaSuccess && cudaMemset(values, 0, bytes) == cudaSuccess &&
+        cudaMemset(query, 0, dim * sizeof(float)) == cudaSuccess &&
+        cudaMemcpy(scales, ones.data(), capacity * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemcpy(bias, &last_bias, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
+        cudaMemset(values + (local ? ((length - 1) % capacity) * dim : 0), 64, dim) == cudaSuccess;
+    if (ok) {
+        inkling2::kernels::launch_gqa_decode_k8v8(query, nullptr, false, local ? bias : nullptr, local ? 1 : 0,
+            nullptr, nullptr, keys, scales, values, scales, out, 1, 1, dim, length, capacity,
+            local ? capacity : 0, 22.627417f, 1.0f, nullptr);
+        ok = cudaMemcpy(result, out, sizeof(result), cudaMemcpyDeviceToHost) == cudaSuccess;
+        const float expected = local ? 64.0f / (1.0f + (capacity - 1) * std::exp(-last_bias)) : 64.0f / length;
+        for (float value : result) ok = ok && std::fabs(value - expected) < expected * 1e-5f;
+    }
+    cudaFree(bias); cudaFree(out); cudaFree(query); cudaFree(scales); cudaFree(values); cudaFree(keys);
+    return ok;
+}
+
 bool test_bf16_decode_projection() {
     const __nv_bfloat16 weights[] = {
         __float2bfloat16(2.0f), __float2bfloat16(-0.5f),
@@ -319,6 +352,9 @@ int main(int argc, char** argv) {
     if (!test_relative_logits())         { IK_LOG_ERROR("Test", "FAIL: relative logits"); ++failed; }
     if (!test_grouped_q8_tensor_core()) { IK_LOG_ERROR("Test", "FAIL: grouped Q8 Tensor Core"); ++failed; }
     if (!test_q8_group_rounding())       { IK_LOG_ERROR("Test", "FAIL: Q8 group rounding"); ++failed; }
+    if (!test_context_boundary(false) || !test_context_boundary(true)) {
+        IK_LOG_ERROR("Test", "FAIL: 131072-position global attention or sliding cache wrap"); ++failed;
+    }
 
     if (failed == 0) {
         IK_LOG_INFO("Test", "All CUDA 13.5 sm_120a tests passed");

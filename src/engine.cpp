@@ -129,6 +129,7 @@ void Inkling2Engine::unload() noexcept {
     if (h_top_weights_) { OsRuntime::free_pinned_aligned(h_top_weights_); h_top_weights_ = nullptr; }
     if (h_next_token_) { OsRuntime::free_pinned_aligned(h_next_token_); h_next_token_ = nullptr; }
     layers_.clear();
+    kv_offsets_.clear();
 }
 
 const uint8_t* Inkling2Engine::trunk_ptr(const std::string& name) const noexcept {
@@ -153,6 +154,11 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     }
 
     const auto& cfg = file_.config();
+    if (opts.max_seq_len < 1 || opts.max_seq_len > EngineOptions::max_supported_context ||
+        opts.max_seq_len > cfg.model_max_length || cfg.sliding_window_size < 1) {
+        IK_LOG_ERROR("Engine", "Requested context exceeds the supported model window");
+        return false;
+    }
     if (cfg.num_hidden_layers < 1 || cfg.num_hidden_layers > 64 || cfg.hidden_size < 1 ||
         cfg.n_layers_per_attn_res_block < 1 || cfg.head_dim != 128 || cfg.hidden_size % 256 != 0 ||
         cfg.intermediate_size < 1 || cfg.intermediate_size % 128 != 0 ||
@@ -340,10 +346,19 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     // 2. Allocate per-pass isolated K8V8 KV cache + SConv-4 states + scratchpads
     const int D = cfg.hidden_size;
     const int KV_dim = cfg.num_key_value_heads * cfg.head_dim;
-    const size_t kv_elems = static_cast<size_t>(n_logical_layers_) * cfg.num_key_value_heads *
-                            opts.max_seq_len * cfg.head_dim;
-    const size_t kv_scale_elems = static_cast<size_t>(n_logical_layers_) * cfg.num_key_value_heads *
-                                  opts.max_seq_len;
+    kv_offsets_.push_back(0);
+    const auto add_slots = [&](int first, int end) {
+        for (int layer = first; layer < end; ++layer) {
+            const int capacity = cfg.is_local_layer[layer]
+                ? std::min(cfg.sliding_window_size, opts.max_seq_len) : opts.max_seq_len;
+            kv_offsets_.push_back(kv_offsets_.back() + static_cast<size_t>(capacity));
+        }
+    };
+    add_slots(0, cfg.loop_core_start);
+    for (int pass = 0; pass < cfg.loop_num_passes; ++pass) add_slots(cfg.loop_core_start, cfg.loop_core_end);
+    add_slots(cfg.loop_core_end, cfg.num_hidden_layers);
+    const size_t kv_scale_elems = kv_offsets_.back() * cfg.num_key_value_heads;
+    const size_t kv_elems = kv_scale_elems * cfg.head_dim;
 
     const auto enabled = [](const char* name) {
         const char* value = std::getenv(name);
@@ -521,14 +536,15 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
     }
 
     // Append to per-pass isolated K8V8 KV cache + FlashDecoding GQA
-    const size_t kv_slot_off = static_cast<size_t>(logical_slot) * cfg.num_key_value_heads * opts_.max_seq_len * cfg.head_dim;
-    const size_t ks_slot_off = static_cast<size_t>(logical_slot) * cfg.num_key_value_heads * opts_.max_seq_len;
+    const size_t ks_slot_off = kv_offsets_[logical_slot] * cfg.num_key_value_heads;
+    const size_t kv_slot_off = ks_slot_off * cfg.head_dim;
+    const int capacity = static_cast<int>(kv_offsets_[logical_slot + 1] - kv_offsets_[logical_slot]);
 
     kernels::launch_kv_append_k8v8(
         d_k_, d_v_,
         d_k_cache_ + kv_slot_off, d_k_scales_ + ks_slot_off,
         d_v_cache_ + kv_slot_off, d_v_scales_ + ks_slot_off,
-        cfg.num_key_value_heads, cfg.head_dim, pos, opts_.max_seq_len,
+        cfg.num_key_value_heads, cfg.head_dim, local ? pos % capacity : pos, capacity,
         cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, compute_stream_);
 
     const int win = local ? cfg.sliding_window_size : 0;
@@ -546,7 +562,7 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
         d_v_cache_ + kv_slot_off, d_v_scales_ + ks_slot_off,
         d_attn_out_,
         cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
-        pos + 1, opts_.max_seq_len, win,
+        pos + 1, capacity, win,
         cfg.qk_l2_clip_threshold, tau, compute_stream_);
 
     kernels::launch_round_q8_g64(d_attn_out_, d_quantized_input_, Q_dim, compute_stream_, d_q8_codes_, d_q8_scales_);
