@@ -1,4 +1,5 @@
 #include "inkling2/cuda_kernels.cuh"
+#include "inkling2/strata_sk_codec.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp4.h>
@@ -299,6 +300,7 @@ __global__ void kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
 // 4. Decode GEMV Kernels (Q8_ROW __dp4a, F32, SF4/NVFP4, S2_K/S3_K/S6_K)
 // ============================================================================
 
+template<bool Bf16>
 __global__ void kernel_embed_q8_row_lookup(const uint8_t* __restrict__ embed_q8_row,
                                            const float* __restrict__ embed_norm_w,
                                            float* __restrict__ out_h,
@@ -307,15 +309,17 @@ __global__ void kernel_embed_q8_row_lookup(const uint8_t* __restrict__ embed_q8_
                                            int hidden_dim,
                                            float eps) {
     const int safe_id = (token_id >= 0 && token_id < vocab_size) ? token_id : 0;
-    const int8_t* row = reinterpret_cast<const int8_t*>(embed_q8_row) + static_cast<size_t>(safe_id) * hidden_dim;
-    const float* scales = reinterpret_cast<const float*>(embed_q8_row + static_cast<size_t>(vocab_size) * hidden_dim);
-    const float sc = scales[safe_id];
+    const float* scales = reinterpret_cast<const float*>(embed_q8_row);
+    const int8_t* rows = reinterpret_cast<const int8_t*>(scales + vocab_size);
+    const int8_t* row = rows + static_cast<size_t>(safe_id) * hidden_dim;
+    const float sc = Bf16 ? 1.0f : scales[safe_id];
+    const auto* bf16_row = reinterpret_cast<const __nv_bfloat16*>(embed_q8_row) + static_cast<size_t>(safe_id) * hidden_dim;
 
     __shared__ float ssum[32];
     const int tid = threadIdx.x;
     float ss = 0.0f;
     for (int i = tid; i < hidden_dim; i += blockDim.x) {
-        const float v = static_cast<float>(row[i]) * sc;
+        const float v = Bf16 ? __bfloat162float(bf16_row[i]) : static_cast<float>(row[i]) * sc;
         out_h[i] = v;
         ss = fmaf(v, v, ss);
     }
@@ -381,8 +385,9 @@ __global__ void kernel_gemv_q8_row(const uint8_t* __restrict__ w_q8_row,
     const int row = blockIdx.x * 8 + warp_in_block;
     if (row >= N) return;
 
-    const int8_t* w_row = reinterpret_cast<const int8_t*>(w_q8_row) + static_cast<size_t>(row) * K;
-    const float* w_scales = reinterpret_cast<const float*>(w_q8_row + static_cast<size_t>(N) * K);
+    const float* w_scales = reinterpret_cast<const float*>(w_q8_row);
+    const int8_t* rows = reinterpret_cast<const int8_t*>(w_scales + N);
+    const int8_t* w_row = rows + static_cast<size_t>(row) * K;
 
     int32_t acc = 0;
     const int k4 = K >> 2;
@@ -403,7 +408,90 @@ __global__ void kernel_gemv_q8_row(const uint8_t* __restrict__ w_q8_row,
     }
 }
 
-__global__ void kernel_gemv_f32(const float* __restrict__ W,
+__global__ void kernel_gemv_q8_row_f32(const uint8_t* weights, const float* input,
+                                       float* output, int rows, int width) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const auto* scales = reinterpret_cast<const float*>(weights);
+    const auto* packed = reinterpret_cast<const int8_t*>(scales + rows) + static_cast<size_t>(row) * width;
+    float total = 0.0f;
+    for (int index = lane; index < width; index += 32) {
+        total = fmaf(static_cast<float>(packed[index]), input[index], total);
+    }
+    total = warp_reduce_sum(total);
+    if (lane == 0) output[row] = total * scales[row];
+}
+
+// INT8 MMA broadcasts one activation vector across the eight output columns of each tile.
+// Four warps split the K groups. Each group has its own activation scale.
+__global__ void kernel_gemv_q8_group_tc(const uint8_t* weights, const int8_t* codes, const float* scales,
+                                        float* output, int rows, int width) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x / 32;
+    const int row = 16 * blockIdx.x + lane / 4;
+    const auto* row_scales = reinterpret_cast<const float*>(weights);
+    const auto* packed = reinterpret_cast<const int8_t*>(row_scales + rows);
+    float low = 0.0f, high = 0.0f;
+    for (int group = warp; group < width / 64; group += 4) {
+        int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int col = 64 * group + 32 * half + 4 * (lane & 3);
+            const size_t index = static_cast<size_t>(row) * width + col;
+            const size_t stride = 8ULL * width;
+            const auto a0 = row < rows ? *reinterpret_cast<const uint32_t*>(packed + index) : 0u;
+            const auto a1 = row + 8 < rows ? *reinterpret_cast<const uint32_t*>(packed + index + stride) : 0u;
+            const auto a2 = row < rows ? *reinterpret_cast<const uint32_t*>(packed + index + 16) : 0u;
+            const auto a3 = row + 8 < rows ? *reinterpret_cast<const uint32_t*>(packed + index + stride + 16) : 0u;
+            const auto b0 = *reinterpret_cast<const uint32_t*>(codes + col);
+            const auto b1 = *reinterpret_cast<const uint32_t*>(codes + col + 16);
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                         "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                         : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+                         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        low = fmaf(static_cast<float>(d0), scales[group], low);
+        high = fmaf(static_cast<float>(d2), scales[group], high);
+    }
+    __shared__ float partials[4][16];
+    if ((lane & 3) == 0) {
+        partials[warp][lane / 4] = low;
+        partials[warp][8 + lane / 4] = high;
+    }
+    __syncthreads();
+    const int out_row = 16 * blockIdx.x + threadIdx.x;
+    if (threadIdx.x < 16 && out_row < rows) {
+        float sum = 0;
+        for (int w = 0; w < 4; ++w) sum += partials[w][threadIdx.x];
+        output[out_row] = sum * row_scales[out_row];
+    }
+}
+
+__global__ void kernel_round_q8_g64(const float* input, float* output, int groups,
+                                    int8_t* codes, float* scales) {
+    const int group = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (group >= groups) return;
+    const int index = group * 64 + lane * 2;
+    const float first = input[index];
+    const float second = input[index + 1];
+    const float maximum = __shfl_sync(0xffffffffU, warp_reduce_max(fmaxf(fabsf(first), fabsf(second))), 0);
+    const float scale = maximum * (1.0f / 127.0f);
+    const float inverse = maximum > 0.0f ? 127.0f / maximum : 0.0f;
+    const auto a = static_cast<int8_t>(max(-127, min(127, __float2int_rn(first * inverse))));
+    const auto b = static_cast<int8_t>(max(-127, min(127, __float2int_rn(second * inverse))));
+    output[index] = static_cast<float>(a) * scale;
+    output[index + 1] = static_cast<float>(b) * scale;
+    if (codes) {
+        codes[index] = a;
+        codes[index + 1] = b;
+        if (lane == 0) scales[group] = scale;
+    }
+}
+
+template <typename Weight>
+__global__ void kernel_gemv_dense(const Weight* __restrict__ W,
                                 const float* __restrict__ bias,
                                 const float* __restrict__ x,
                                 float* __restrict__ y,
@@ -413,10 +501,10 @@ __global__ void kernel_gemv_f32(const float* __restrict__ W,
     const int row = blockIdx.x * 8 + warp_in_block;
     if (row >= N) return;
 
-    const float* w_row = W + static_cast<size_t>(row) * K;
+    const Weight* w_row = W + static_cast<size_t>(row) * K;
     float acc = 0.0f;
     for (int i = lane; i < K; i += 32) {
-        acc = fmaf(w_row[i], x[i], acc);
+        acc = fmaf(static_cast<float>(w_row[i]), x[i], acc);
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
@@ -425,23 +513,24 @@ __global__ void kernel_gemv_f32(const float* __restrict__ W,
 }
 
 __global__ void kernel_gemv_sf4_nvfp4(const uint8_t* __restrict__ w_blob,
+                                      const float* __restrict__ outer_scales,
+                                      int outer_index,
                                       const float* __restrict__ x,
                                       float* __restrict__ y,
                                       int N, int K) {
     // SF4 layout:
     //   [0 .. N*K/2): packed E2M1 nibbles (2 elements per byte)
     //   [N*K/2 .. N*K/2 + N*K/16): UE4M3 block-16 scales
-    //   trailing FP32 tensor scale2
+    // The expert header holds the outer scale numerator and denominator for each projection.
     const int warp_in_block = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int row = blockIdx.x * 8 + warp_in_block;
     if (row >= N) return;
 
     const size_t weight_bytes = static_cast<size_t>(N) * (K >> 1);
-    const size_t scale_bytes = static_cast<size_t>(N) * (K >> 4);
     const uint8_t* w_row = w_blob + static_cast<size_t>(row) * (K >> 1);
     const uint8_t* s_row = w_blob + weight_bytes + static_cast<size_t>(row) * (K >> 4);
-    const float scale2 = *reinterpret_cast<const float*>(w_blob + weight_bytes + scale_bytes);
+    const float scale2 = outer_scales[outer_index] / outer_scales[outer_index + 1];
 
     const int n_blocks = K >> 4;  // 16 elements per block
     float acc = 0.0f;
@@ -462,12 +551,31 @@ __global__ void kernel_gemv_sf4_nvfp4(const uint8_t* __restrict__ w_blob,
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
-        y[row] = acc * (isfinite(scale2) && scale2 != 0.0f ? scale2 : 1.0f);
+        y[row] = acc * scale2;
     }
+}
+
+__global__ void kernel_gemv_mx8(const uint8_t* matrix, const float* input, float* output,
+                                int rows, int width) {
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= rows) return;
+    const int lane = threadIdx.x & 31;
+    const size_t start = static_cast<size_t>(row) * width;
+    const auto* scales = matrix + static_cast<size_t>(rows) * width + start / 32;
+    float sum = 0.0f;
+    for (int column = lane; column < width; column += 32) {
+        const uint8_t exponent = scales[column / 32];
+        const float scale = exponent == 255 ? 0.0f : ldexpf(1.0f, int(exponent) - 127);
+        const auto value = __nv_cvt_fp8_to_halfraw(matrix[start + column], __NV_E4M3);
+        sum = fmaf(__half2float(__half(value)) * scale, input[column], sum);
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) output[row] = sum;
 }
 
 __global__ void kernel_gemv_strata_quant(const uint8_t* __restrict__ w_blob,
                                          int bpw,
+                                         int rows_per_group,
                                          const float* __restrict__ x,
                                          float* __restrict__ y,
                                          int N, int K) {
@@ -477,34 +585,18 @@ __global__ void kernel_gemv_strata_quant(const uint8_t* __restrict__ w_blob,
     const int row = blockIdx.x * 8 + warp_in_block;
     if (row >= N) return;
 
-    const int n_blk = K / 256;
-    const size_t blk_bytes = (bpw == 6) ? 198ULL : (bpw == 3 ? 102ULL : 70ULL);
-    const uint8_t* row_ptr = w_blob + static_cast<size_t>(row) * n_blk * blk_bytes;
+    const int n_blk = (K * rows_per_group) / 256;
+    const size_t blk_bytes = static_cast<size_t>(sk::block_bytes(bpw));
+    const uint8_t* group = w_blob + static_cast<size_t>(row / rows_per_group) * n_blk * blk_bytes;
 
     float acc = 0.0f;
-    const int mask = (1 << bpw) - 1;
-    const float bias = static_cast<float>(1 << (bpw - 1));
-
-    for (int b = 0; b < n_blk; ++b) {
-        const uint8_t* bp = row_ptr + b * blk_bytes;
-        // FP16 superblock scale at byte 0..1 (guard NaN/Inf from packed bitstreams)
+    for (int i = lane; i < K; i += 32) {
+        const int packed = sk::column_in_group(row, i, K, rows_per_group);
+        const uint8_t* bp = group + (packed >> 8) * blk_bytes;
+        // The scale follows the .strata layout and applies per 64-weight group.
         const __half d_h = *reinterpret_cast<const __half*>(bp);
-        float d = __half2float(d_h);
-        if (!isfinite(d) || fabsf(d) > 64.0f) d = 0.0f;
-        const uint8_t* qs = bp + 2;
-        const float* xb = x + b * 256;
-
-        float blk_acc = 0.0f;
-        for (int i = lane; i < 256; i += 32) {
-            const int bit_pos = i * bpw;
-            const int byte_idx = bit_pos >> 3;
-            const int bit_off = bit_pos & 7;
-            const uint32_t raw = static_cast<uint32_t>(qs[byte_idx]) |
-                                 (static_cast<uint32_t>(qs[byte_idx + 1]) << 8);
-            const int q = static_cast<int>((raw >> bit_off) & mask);
-            blk_acc = fmaf(static_cast<float>(q) - bias, xb[i], blk_acc);
-        }
-        acc = fmaf(blk_acc, d, acc);
+        const float d = __half2float(d_h);
+        acc = fmaf(sk::weight(bp, bpw, packed & 255, d), x[i], acc);
     }
 
     acc = warp_reduce_sum(acc);
@@ -545,11 +637,60 @@ __global__ void kernel_rmsnorm(const float* __restrict__ x,
     }
 }
 
-__global__ void kernel_sconv4_step(const float* __restrict__ x,
+__global__ void kernel_depth_mix(const float* blocks, int count, const float* current,
+                                 const float* query, float* output, int width) {
+    __shared__ float dot[256], square[256], scores[65], inv_rms[65];
+    const int thread = threadIdx.x;
+    for (int index = 0; index <= count; ++index) {
+        const float* state = index == count ? current : blocks + static_cast<size_t>(index) * width;
+        float total = 0.0f;
+        float norm = 0.0f;
+        for (int channel = thread; channel < width; channel += blockDim.x) {
+            const float value = state[channel];
+            total = fmaf(query[channel], value, total);
+            norm = fmaf(value, value, norm);
+        }
+        dot[thread] = total;
+        square[thread] = norm;
+        __syncthreads();
+        for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+            if (thread < stride) {
+                dot[thread] += dot[thread + stride];
+                square[thread] += square[thread + stride];
+            }
+            __syncthreads();
+        }
+        if (thread == 0) {
+            inv_rms[index] = rsqrtf(square[0] / width + 1e-6f);
+            scores[index] = dot[0] * inv_rms[index] * rsqrtf(static_cast<float>(width));
+        }
+        __syncthreads();
+    }
+    if (thread == 0) {
+        float maximum = scores[0];
+        for (int index = 1; index <= count; ++index) maximum = fmaxf(scores[index], maximum);
+        float sum = 0.0f;
+        for (int index = 0; index <= count; ++index) {
+            scores[index] = expf(scores[index] - maximum);
+            sum += scores[index];
+        }
+        for (int index = 0; index <= count; ++index) scores[index] *= inv_rms[index] / sum;
+    }
+    __syncthreads();
+    for (int channel = thread; channel < width; channel += blockDim.x) {
+        float value = scores[count] * current[channel];
+        for (int index = 0; index < count; ++index) {
+            value = fmaf(scores[index], blocks[static_cast<size_t>(index) * width + channel], value);
+        }
+        output[channel] = value;
+    }
+}
+
+__global__ void kernel_sconv4_step(const float* x,
                                    const float* __restrict__ w,
                                    float* __restrict__ state,
-                                   float* __restrict__ y,
-                                   int D) {
+                                   float* y,
+                                   int D, const float* dynamic_taps, int heads) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     float* st = state + d * 3;
@@ -557,8 +698,14 @@ __global__ void kernel_sconv4_step(const float* __restrict__ x,
     const float s1 = st[1];
     const float s2 = st[2];
     const float cur = x[d];
-    const float* wd = w + d * 4;
-    y[d] = wd[0] * s0 + wd[1] * s1 + wd[2] * s2 + wd[3] * cur;
+    if (dynamic_taps) {
+        const float* taps = dynamic_taps + (d / (D / heads)) * 4;
+        y[d] = (cur + (w[d] + taps[0]) * cur + (w[D + d] + taps[1]) * s2 +
+                (w[2 * D + d] + taps[2]) * s1 + (w[3 * D + d] + taps[3]) * s0) / 3.0f;
+    } else {
+        const float* wd = w + d * 4;
+        y[d] = (cur + wd[0] * s0 + wd[1] * s1 + wd[2] * s2 + wd[3] * cur) * 0.4472135955f;
+    }
     st[0] = s1;
     st[1] = s2;
     st[2] = cur;
@@ -597,8 +744,8 @@ __global__ void kernel_kv_append_k8v8(const float* __restrict__ k_in,
     }
     __syncthreads();
 
-    float k_norm = sqrtf(sk[0] + sk[1] + sk[2] + sk[3] + 1e-12f);
-    float k_clip = (k_norm > qk_clip_thresh) ? (qk_clip_thresh / k_norm) : 1.0f;
+    const float k_norm = sqrtf(sk[0] + sk[1] + sk[2] + sk[3]) + 1e-6f;
+    const float k_clip = fminf(1.0f, qk_clip_thresh / k_norm);
     float k_val = kv * k_clip;
 
     float v_inv_rms = rsqrtf((sv[0] + sv[1] + sv[2] + sv[3]) / static_cast<float>(head_dim) + eps);
@@ -626,7 +773,37 @@ __global__ void kernel_kv_append_k8v8(const float* __restrict__ k_in,
     }
 }
 
+__global__ void kernel_relative_logits(const float* __restrict__ r,
+                                       const float* __restrict__ r_scale, bool shared_scale,
+                                       const float* __restrict__ projection,
+                                       float* __restrict__ table, int dim, int extent,
+                                       float clip, float tau) {
+    const int tid = threadIdx.x;
+    const int q_head = blockIdx.x;
+    __shared__ float query[32];
+    if (tid < 32) {
+        const int base = q_head * dim;
+        const float weight = r_scale && tid < dim ? r_scale[(shared_scale ? 0 : base) + tid] : 1.0f;
+        const float v = tid < dim ? r[base + tid] * weight : 0.0f;
+        const float norm = sqrtf(warp_reduce_sum(v * v));
+        const float gain = __shfl_sync(0xffffffffU, fminf(1.0f, clip / (norm + 1e-6f)), 0);
+        query[tid] = v * gain * tau;
+    }
+    __syncthreads();
+    for (int distance = tid; distance < extent; distance += blockDim.x) {
+        float sum = 0.0f;
+        for (int i = 0; i < dim; ++i) {
+            sum = fmaf(query[i], projection[i * extent + distance], sum);
+        }
+        table[q_head * extent + distance] = sum;
+    }
+}
+
 __global__ void kernel_gqa_decode_k8v8(const float* __restrict__ q,
+                                       const float* __restrict__ q_scale,
+                                       bool shared_q_scale,
+                                       const float* __restrict__ rel_logits,
+                                       int rel_extent,
                                        const float* __restrict__ gate_attn,
                                        const float* __restrict__ sink_logits,
                                        const int8_t* __restrict__ k_cache,
@@ -641,15 +818,15 @@ __global__ void kernel_gqa_decode_k8v8(const float* __restrict__ q,
                                        int max_seq,
                                        int window_size,
                                        float qk_clip_thresh,
-                                       float log_n_floor,
-                                       float log_alpha) {
+                                       float tau) {
     // 1 block (128 threads = head_dim) per Q head
     const int qh = blockIdx.x;
     const int d = threadIdx.x;
     if (qh >= n_q_heads || d >= head_dim) return;
 
     const int kvh = qh / (n_q_heads / n_kv_heads);
-    const float qv_raw = q[qh * head_dim + d];
+    const int q_offset = qh * head_dim + d;
+    const float qv_raw = q[q_offset] * (q_scale ? q_scale[shared_q_scale ? d : q_offset] : 1.0f);
 
     // Q L2 clipping
     __shared__ float sq[4];
@@ -658,13 +835,10 @@ __global__ void kernel_gqa_decode_k8v8(const float* __restrict__ q,
     float q_ss = warp_reduce_sum(qv_raw * qv_raw);
     if (lane == 0) sq[wid] = q_ss;
     __syncthreads();
-    const float q_norm = sqrtf(sq[0] + sq[1] + sq[2] + sq[3] + 1e-12f);
-    const float q_clip = (q_norm > qk_clip_thresh) ? (qk_clip_thresh / q_norm) : 1.0f;
-
-    float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim));
-    if (window_size <= 0 && seq_len > static_cast<int>(log_n_floor)) {
-        inv_sqrt_d *= (1.0f + log_alpha * logf(static_cast<float>(seq_len) / log_n_floor));
-    }
+    const float q_norm = sqrtf(sq[0] + sq[1] + sq[2] + sq[3]) + 1e-6f;
+    __syncthreads();
+    const float q_clip = fminf(1.0f, qk_clip_thresh / q_norm);
+    const float inv_sqrt_d = rsqrtf(static_cast<float>(head_dim)) * tau;
     const float qv = qv_raw * q_clip * inv_sqrt_d;
 
     const int start_pos = (window_size > 0 && seq_len > window_size) ? (seq_len - window_size) : 0;
@@ -684,7 +858,10 @@ __global__ void kernel_gqa_decode_k8v8(const float* __restrict__ q,
         float dot = warp_reduce_sum(qv * k_val);
         if (lane == 0) sq[wid] = dot;
         __syncthreads();
-        const float score = sq[0] + sq[1] + sq[2] + sq[3];
+        const int distance = seq_len - 1 - t;
+        const float bias = rel_logits && distance < rel_extent ? rel_logits[qh * rel_extent + distance] : 0.0f;
+        const float score = sq[0] + sq[1] + sq[2] + sq[3] + bias;
+        __syncthreads();
 
         const float m_new = fmaxf(m_i, score);
         const float exp_old = expf(m_i - m_new);
@@ -704,24 +881,40 @@ __global__ void kernel_gqa_decode_k8v8(const float* __restrict__ q,
     out[qh * head_dim + d] = res;
 }
 
-__global__ void kernel_loop_controller_rank64(const float* __restrict__ h_cur,
+__global__ void kernel_loop_controller_rank64(const float* h_cur,
                                               const float* __restrict__ h_prev,
                                               const float* __restrict__ w_down,
                                               const float* __restrict__ w_forget,
                                               const float* __restrict__ w_gain,
-                                              float* __restrict__ h_out,
+                                              float* h_out,
                                               int D, int rank) {
-    // Stage 1: compute z[rank] = tanh(W_down[rank, 2*D] * [h_cur, h_prev]) in shared memory
-    __shared__ float z[64];
+    __shared__ float z[64], cur_squares[256], prev_squares[256];
     const int tid = threadIdx.x;
+    float cur = 0.0f, prev = 0.0f;
+    for (int channel = tid; channel < D; channel += blockDim.x) {
+        cur = fmaf(h_cur[channel], h_cur[channel], cur);
+        prev = fmaf(h_prev[channel], h_prev[channel], prev);
+    }
+    cur_squares[tid] = cur;
+    prev_squares[tid] = prev;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride /= 2) {
+        if (tid < stride) {
+            cur_squares[tid] += cur_squares[tid + stride];
+            prev_squares[tid] += prev_squares[tid + stride];
+        }
+        __syncthreads();
+    }
+    const float cur_inv = rsqrtf(cur_squares[0] / D + 1e-6f);
+    const float prev_inv = rsqrtf(prev_squares[0] / D + 1e-6f);
     if (tid < rank) {
         const float* row = w_down + static_cast<size_t>(tid) * (2 * D);
         float acc = 0.0f;
         for (int i = 0; i < D; ++i) {
-            acc = fmaf(row[i], h_cur[i], acc);
-            acc = fmaf(row[D + i], h_prev[i], acc);
+            acc = fmaf(row[i], h_cur[i] * cur_inv, acc);
+            acc = fmaf(row[D + i], h_prev[i] * prev_inv, acc);
         }
-        z[tid] = tanhf(acc);
+        z[tid] = acc;
     }
     __syncthreads();
 
@@ -735,13 +928,12 @@ __global__ void kernel_loop_controller_rank64(const float* __restrict__ h_cur,
             f_acc = fmaf(wf[r], z[r], f_acc);
             g_acc = fmaf(wg[r], z[r], g_acc);
         }
-        const float f_gate = 1.0f / (1.0f + expf(-f_acc));
-        const float g_gate = 1.0f / (1.0f + expf(-g_acc));
-        h_out[d] = f_gate * h_cur[d] + g_gate * h_prev[d];
+        h_out[d] = (1.0f - tanhf(f_acc)) * h_cur[d] + tanhf(g_acc) * h_prev[d];
     }
 }
 
 __global__ void kernel_moe_top8_route(const float* __restrict__ logits,
+                                      const float* __restrict__ bias,
                                       int* __restrict__ out_ids,
                                       float* __restrict__ out_weights,
                                       int n_experts,
@@ -760,19 +952,20 @@ __global__ void kernel_moe_top8_route(const float* __restrict__ logits,
         bool used[256]{};
         for (int k = 0; k < top_k; ++k) {
             int best = 0;
-            float best_v = -1.0f;
+            float best_v = -INFINITY;
             for (int e = 0; e < n_experts; ++e) {
-                if (!used[e] && probs[e] > best_v) {
-                    best_v = probs[e];
+                const float score = probs[e] + (bias ? bias[e] : 0.0f);
+                if (!used[e] && score > best_v) {
+                    best_v = score;
                     best = e;
                 }
             }
             used[best] = true;
             out_ids[k] = best;
-            out_weights[k] = best_v;
-            wsum += best_v;
+            out_weights[k] = probs[best];
+            wsum += probs[best];
         }
-        const float inv = (wsum > 1e-12f) ? (route_scale / wsum) : 1.0f;
+        const float inv = route_scale / (wsum + 1e-20f);
         for (int k = 0; k < top_k; ++k) {
             out_weights[k] *= inv;
         }
@@ -780,18 +973,20 @@ __global__ void kernel_moe_top8_route(const float* __restrict__ logits,
 }
 
 __global__ void kernel_softcap_swiglu(const float* __restrict__ gate_up,
+                                      const __half* __restrict__ feature_scales,
                                       float* __restrict__ hidden,
                                       int intermediate_size,
                                       float gate_softcap,
                                       float up_softcap) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= intermediate_size) return;
-    const float g_raw = gate_up[i];
-    const float u_raw = gate_up[intermediate_size + i];
+    const float g_raw = gate_up[2 * i];
+    const float u_raw = gate_up[2 * i + 1];
     const float g = gate_softcap * tanhf(g_raw / gate_softcap);
     const float u = up_softcap * tanhf(u_raw / up_softcap);
-    const float silu_g = g / (1.0f + expf(-g));
-    hidden[i] = silu_g * u;
+    const float sigmoid = 1.0f / (1.0f + expf(-fminf(80.0f, fmaxf(-80.0f, g_raw))));
+    const float feature_scale = feature_scales ? __half2float(feature_scales[i]) : 1.0f;
+    hidden[i] = g * sigmoid * u / feature_scale;
 }
 
 __global__ void kernel_weighted_add(float* __restrict__ y,
@@ -814,8 +1009,8 @@ __global__ void kernel_argmax(const float* __restrict__ logits, int* __restrict_
     __shared__ float smax[32];
     __shared__ int sidx[32];
     const int tid = threadIdx.x;
-    float best_v = -1e38f;
-    int best_i = 0;
+    float best_v = -INFINITY;
+    int best_i = -1;
     for (int i = tid; i < V; i += blockDim.x) {
         const float v = logits[i];
         if (isfinite(v) && v > best_v) {
@@ -900,7 +1095,7 @@ void launch_embed_q8_row_lookup(const uint8_t* embed_q8_row,
                                 int hidden_dim,
                                 float eps,
                                 cudaStream_t stream) {
-    kernel_embed_q8_row_lookup<<<1, 256, 0, stream>>>(
+    kernel_embed_q8_row_lookup<false><<<1, 256, 0, stream>>>(
         embed_q8_row, embed_norm_w, out_h, token_id, vocab_size, hidden_dim, eps);
 }
 
@@ -925,30 +1120,69 @@ void launch_gemv_f32(const float* W,
                      int N, int K,
                      cudaStream_t stream) {
     const int blocks = (N + 7) / 8;
-    kernel_gemv_f32<<<blocks, 256, 0, stream>>>(W, bias, x, y, N, K);
+    kernel_gemv_dense<<<blocks, 256, 0, stream>>>(W, bias, x, y, N, K);
+}
+
+void launch_gemv_bf16(const __nv_bfloat16* weights, const float* input, float* output,
+                      int rows, int width, cudaStream_t stream) {
+    kernel_gemv_dense<<<(rows + 7) / 8, 256, 0, stream>>>(weights, nullptr, input, output, rows, width);
 }
 
 void launch_gemv_sf4_nvfp4(const uint8_t* w_blob,
+                           const float* outer_scales,
+                           int outer_index,
                            const float* x,
                            float* y,
                            int N, int K,
                            cudaStream_t stream) {
     const int blocks = (N + 7) / 8;
-    kernel_gemv_sf4_nvfp4<<<blocks, 256, 0, stream>>>(w_blob, x, y, N, K);
+    kernel_gemv_sf4_nvfp4<<<blocks, 256, 0, stream>>>(w_blob, outer_scales, outer_index, x, y, N, K);
+}
+
+void launch_embed_bf16_lookup(const uint8_t* table, const float* norm, float* out,
+                              int token, int vocab, int width, float eps, cudaStream_t stream) {
+    kernel_embed_q8_row_lookup<true><<<1, 256, 0, stream>>>(table, norm, out, token, vocab, width, eps);
+}
+
+void launch_gemv_mx8(const uint8_t* matrix, const float* input, float* output,
+                     int rows, int width, cudaStream_t stream) {
+    kernel_gemv_mx8<<<(rows + 7) / 8, 256, 0, stream>>>(matrix, input, output, rows, width);
 }
 
 void launch_gemv_strata_quant(const uint8_t* w_blob,
                               int bits_per_weight,
+                              int rows_per_group,
                               const float* x,
                               float* y,
                               int N, int K,
                               cudaStream_t stream) {
     const int blocks = (N + 7) / 8;
-    kernel_gemv_strata_quant<<<blocks, 256, 0, stream>>>(w_blob, bits_per_weight, x, y, N, K);
+    kernel_gemv_strata_quant<<<blocks, 256, 0, stream>>>(w_blob, bits_per_weight, rows_per_group, x, y, N, K);
 }
 
 void launch_rmsnorm(const float* x, const float* w, float* y, int D, float eps, cudaStream_t stream) {
     kernel_rmsnorm<<<1, 256, 0, stream>>>(x, w, y, D, eps);
+}
+
+void launch_depth_mix(const float* blocks, int count, const float* current, const float* query,
+                      float* output, int width, cudaStream_t stream) {
+    kernel_depth_mix<<<1, 256, 0, stream>>>(blocks, count, current, query, output, width);
+}
+
+void launch_gemv_q8_row_f32(const uint8_t* weights, const float* input, float* output,
+                            int rows, int width, cudaStream_t stream) {
+    kernel_gemv_q8_row_f32<<<(rows + 7) / 8, 256, 0, stream>>>(weights, input, output, rows, width);
+}
+
+void launch_gemv_q8_group_tc(const uint8_t* weights, const int8_t* codes, const float* scales,
+                             float* output, int rows, int width, cudaStream_t stream) {
+    kernel_gemv_q8_group_tc<<<(rows + 15) / 16, 128, 0, stream>>>(weights, codes, scales, output, rows, width);
+}
+
+void launch_round_q8_g64(const float* input, float* output, int width, cudaStream_t stream,
+                         int8_t* codes, float* scales) {
+    const int groups = width / 64;
+    kernel_round_q8_g64<<<(groups + 7) / 8, 256, 0, stream>>>(input, output, groups, codes, scales);
 }
 
 void launch_sconv4_step(const float* x,
@@ -956,9 +1190,11 @@ void launch_sconv4_step(const float* x,
                         float* state,
                         float* y,
                         int D,
-                        cudaStream_t stream) {
+                        cudaStream_t stream,
+                        const float* dynamic_taps,
+                        int heads) {
     const int blocks = (D + 255) / 256;
-    kernel_sconv4_step<<<blocks, 256, 0, stream>>>(x, w, state, y, D);
+    kernel_sconv4_step<<<blocks, 256, 0, stream>>>(x, w, state, y, D, dynamic_taps, heads);
 }
 
 void launch_kv_append_k8v8(const float* k_in,
@@ -979,7 +1215,18 @@ void launch_kv_append_k8v8(const float* k_in,
         n_kv_heads, head_dim, pos, max_seq, qk_clip_thresh, eps);
 }
 
+void launch_relative_logits(const float* r, const float* r_scale, bool shared_scale,
+                            const float* projection, float* logits, int heads, int dim,
+                            int extent, float clip, float tau, cudaStream_t stream) {
+    kernel_relative_logits<<<heads, 256, 0, stream>>>(
+        r, r_scale, shared_scale, projection, logits, dim, extent, clip, tau);
+}
+
 void launch_gqa_decode_k8v8(const float* q,
+                            const float* q_scale,
+                            bool shared_q_scale,
+                            const float* rel_logits,
+                            int rel_extent,
                             const float* gate_attn,
                             const float* sink_logits,
                             const int8_t* k_cache,
@@ -994,13 +1241,13 @@ void launch_gqa_decode_k8v8(const float* q,
                             int max_seq,
                             int window_size,
                             float qk_clip_thresh,
-                            float log_n_floor,
-                            float log_alpha,
+                            float tau,
                             cudaStream_t stream) {
     kernel_gqa_decode_k8v8<<<n_q_heads, head_dim, 0, stream>>>(
-        q, gate_attn, sink_logits, k_cache, k_scale_cache, v_cache, v_scale_cache,
+        q, q_scale, shared_q_scale, rel_logits, rel_extent, gate_attn, sink_logits,
+        k_cache, k_scale_cache, v_cache, v_scale_cache,
         out, n_q_heads, n_kv_heads, head_dim, seq_len, max_seq, window_size,
-        qk_clip_thresh, log_n_floor, log_alpha);
+        qk_clip_thresh, tau);
 }
 
 void launch_loop_controller_rank64(const float* h_cur,
@@ -1017,17 +1264,19 @@ void launch_loop_controller_rank64(const float* h_cur,
 }
 
 void launch_moe_top8_route(const float* logits,
+                           const float* bias,
                            int* out_ids,
                            float* out_weights,
                            int n_experts,
                            int top_k,
                            float route_scale,
                            cudaStream_t stream) {
-    kernel_moe_top8_route<<<1, 128, 0, stream>>>(
-        logits, out_ids, out_weights, n_experts, top_k, route_scale);
+    kernel_moe_top8_route<<<1, 256, 0, stream>>>(
+        logits, bias, out_ids, out_weights, n_experts, top_k, route_scale);
 }
 
 void launch_softcap_swiglu(const float* gate_up,
+                           const __half* feature_scales,
                            float* hidden,
                            int intermediate_size,
                            float gate_softcap,
@@ -1035,7 +1284,7 @@ void launch_softcap_swiglu(const float* gate_up,
                            cudaStream_t stream) {
     const int blocks = (intermediate_size + 255) / 256;
     kernel_softcap_swiglu<<<blocks, 256, 0, stream>>>(
-        gate_up, hidden, intermediate_size, gate_softcap, up_softcap);
+        gate_up, feature_scales, hidden, intermediate_size, gate_softcap, up_softcap);
 }
 
 void launch_weighted_add(float* y, const float* x, float weight, int D, cudaStream_t stream) {

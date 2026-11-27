@@ -1,15 +1,185 @@
 #include "inkling2/cuda_kernels.cuh"
 #include "inkling2/engine.hpp"
 #include "inkling2/logging.hpp"
+#include "inkling2/strata_sk_codec.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <string_view>
 #include <vector>
 
 namespace {
+
+// Check the routed lookup against the wire records in physical order, without loading the weights.
+bool test_sq10_expert_directory(const char* model) {
+    inkling2::StrataFile file;
+    if (!file.open(model)) return false;
+    const auto& directory = file.sections().at(3);
+    const auto count = file.expert_table().size();
+    const auto per_layer = static_cast<size_t>(file.config().n_routed_experts);
+    if (!count || !per_layer || directory.id != 3 || !(directory.flags & 1u) || directory.size != count * 34) return false;
+    std::vector<uint8_t> records(count * 32);
+    std::vector<uint16_t> order(count);
+    if (!file.reader().read_exact(directory.offset, records.data(), records.size()) ||
+        !file.reader().read_exact(directory.offset + records.size(), order.data(), order.size() * sizeof(uint16_t))) return false;
+
+    size_t reordered = 0;
+    for (size_t slot = 0; slot < count; ++slot) {
+        const auto* row = records.data() + 32 * slot;
+        uint16_t id{};
+        uint64_t offset{};
+        std::memcpy(&id, row, sizeof(id));
+        std::memcpy(&offset, row + 8, sizeof(offset));
+        if (id >= per_layer) return false;
+        const auto& expert = file.expert_entry(static_cast<int>(slot / per_layer), id);
+        if (expert.offset_in_sec3 != offset || expert.priority_rank >= count ||
+            order[expert.priority_rank] != slot) return false;
+        if (id != slot % per_layer) ++reordered;
+    }
+    IK_LOG_INFO("Test", "Verified ", count, " routed experts, including ", reordered, " reordered records");
+    return reordered != 0;
+}
+
+constexpr bool strata_codec_reference() {
+    uint8_t s6[198]{};
+    s6[2] = 255;
+    s6[3] = 1;
+    s6[6] = 0x2f;
+    s6[134] = 0x0b;
+    uint8_t s3[102]{};
+    s3[2] = 255;
+    s3[6] = 0x03;
+    s3[70] = 0x01;
+    uint8_t s2[70]{};
+    s2[2] = 255;
+    s2[6] = 0x03;
+    return inkling2::sk::block_bytes(6) == 198
+        && inkling2::sk::block_bytes(3) == 102
+        && inkling2::sk::block_bytes(2) == 70
+        && inkling2::sk::column_in_group(0, 1151, 1152, 2) == 1151
+        && inkling2::sk::column_in_group(1, 0, 1152, 2) == 1152
+        && inkling2::sk::column_in_group(2, 0, 1152, 2) == 0
+        && inkling2::sk::weight(s6, 6, 0, 2.0f) == 63.0f
+        && inkling2::sk::weight(s6, 6, 1, 2.0f) == 5.0f
+        && inkling2::sk::weight(s6, 6, 64, 255.0f) < -31.4f
+        && inkling2::sk::weight(s6, 6, 128, 2.0f) == 0.0f
+        && inkling2::sk::weight(s3, 3, 0, 2.0f) == 7.0f
+        && inkling2::sk::weight(s2, 2, 0, 2.0f) == 3.0f;
+}
+static_assert(strata_codec_reference());
+
+bool test_bf16_decode_projection() {
+    const __nv_bfloat16 weights[] = {
+        __float2bfloat16(2.0f), __float2bfloat16(-0.5f),
+        __float2bfloat16(-1.0f), __float2bfloat16(3.0f),
+    };
+    constexpr float input[] = {1.00390625f, 0.75f};
+    __nv_bfloat16* d_weights = nullptr;
+    float *d_input = nullptr, *d_output = nullptr;
+    float output[2]{};
+    const bool ready = cudaMalloc(&d_weights, sizeof(weights)) == cudaSuccess
+        && cudaMalloc(&d_input, sizeof(input)) == cudaSuccess
+        && cudaMalloc(&d_output, sizeof(output)) == cudaSuccess
+        && cudaMemcpy(d_weights, weights, sizeof(weights), cudaMemcpyHostToDevice) == cudaSuccess
+        && cudaMemcpy(d_input, input, sizeof(input), cudaMemcpyHostToDevice) == cudaSuccess;
+    bool passed = false;
+    if (ready) {
+        inkling2::kernels::launch_gemv_bf16(d_weights, d_input, d_output, 2, 2, nullptr);
+        passed = cudaMemcpy(output, d_output, sizeof(output), cudaMemcpyDeviceToHost) == cudaSuccess
+            && output[0] == 1.6328125f && output[1] == 1.24609375f;
+    }
+    cudaFree(d_weights);
+    cudaFree(d_input);
+    cudaFree(d_output);
+    return passed;
+}
+
+bool test_relative_logits() {
+    constexpr float input[] = {3.0f, 4.0f};
+    constexpr float projection[] = {1.0f, -1.0f, 2.0f, 1.0f};
+    float *d_input = nullptr, *d_projection = nullptr, *d_output = nullptr;
+    float output[2]{};
+    const bool ready = cudaMalloc(&d_input, sizeof(input)) == cudaSuccess
+        && cudaMalloc(&d_projection, sizeof(projection)) == cudaSuccess
+        && cudaMalloc(&d_output, sizeof(output)) == cudaSuccess
+        && cudaMemcpy(d_input, input, sizeof(input), cudaMemcpyHostToDevice) == cudaSuccess
+        && cudaMemcpy(d_projection, projection, sizeof(projection), cudaMemcpyHostToDevice) == cudaSuccess;
+    bool passed = false;
+    if (ready) {
+        inkling2::kernels::launch_relative_logits(d_input, nullptr, false, d_projection,
+            d_output, 1, 2, 2, 2.5f, 2.0f, nullptr);
+        passed = cudaMemcpy(output, d_output, sizeof(output), cudaMemcpyDeviceToHost) == cudaSuccess
+            && std::fabs(output[0] - 11.0f) < 1e-4f && std::fabs(output[1] - 1.0f) < 1e-4f;
+    }
+    cudaFree(d_input);
+    cudaFree(d_projection);
+    cudaFree(d_output);
+    return passed;
+}
+
+bool test_grouped_q8_tensor_core() {
+    constexpr int rows = 19, width = 320;
+    std::vector<uint8_t> weights(rows * sizeof(float) + rows * width);
+    std::vector<float> input(width);
+    std::vector<float> actual(rows), reference(rows);
+    for (int j = 0; j < width; ++j) input[j] = (j % 23 - 11) * (j / 64 + 1) * 0.37f;
+    for (int r = 0; r < rows; ++r) {
+        const float scale = (r + 1) / 47.0f;
+        std::memcpy(weights.data() + r * sizeof(float), &scale, sizeof(scale));
+        for (int j = 0; j < width; ++j) {
+            const auto q = static_cast<int8_t>((j * 5 + r * 13) % 197 - 98);
+            weights[rows * sizeof(float) + r * width + j] = static_cast<uint8_t>(q);
+        }
+    }
+    uint8_t* matrix = nullptr;
+    float *x = nullptr, *rounded = nullptr, *out = nullptr, *scales = nullptr;
+    int8_t* codes = nullptr;
+    bool ok = cudaMalloc(&matrix, weights.size()) == cudaSuccess &&
+              cudaMalloc(&x, width * sizeof(float)) == cudaSuccess && cudaMalloc(&rounded, width * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&out, rows * sizeof(float)) == cudaSuccess && cudaMalloc(&codes, width) == cudaSuccess &&
+              cudaMalloc(&scales, width / 64 * sizeof(float)) == cudaSuccess &&
+              cudaMemcpy(matrix, weights.data(), weights.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(x, input.data(), width * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        using namespace inkling2::kernels;
+        launch_round_q8_g64(x, rounded, width, nullptr, codes, scales);
+        launch_gemv_q8_row_f32(matrix, rounded, out, rows, width, nullptr);
+        ok = cudaMemcpy(reference.data(), out, rows * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        launch_gemv_q8_group_tc(matrix, codes, scales, out, rows, width, nullptr);
+        ok = ok && cudaMemcpy(actual.data(), out, rows * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int r = 0; r < rows; ++r) {
+            const float error = std::fabs(actual[r] - reference[r]);
+            ok = ok && error <= 0.015f + 1e-5f * std::fabs(reference[r]);
+        }
+    }
+    cudaFree(scales); cudaFree(codes); cudaFree(out); cudaFree(rounded); cudaFree(x); cudaFree(matrix);
+    return ok;
+}
+
+bool test_q8_group_rounding() {
+    float values[128]{};
+    values[0] = 0.5f;
+    values[63] = -2.0f;
+    values[64] = 3.49f;
+    values[127] = 127.0f;
+    float* device = nullptr;
+    if (cudaMalloc(&device, sizeof(values)) != cudaSuccess) return false;
+    const bool copied = cudaMemcpy(device, values, sizeof(values), cudaMemcpyHostToDevice) == cudaSuccess;
+    bool passed = false;
+    if (copied) {
+        inkling2::kernels::launch_round_q8_g64(device, device, 128, nullptr);
+        passed = cudaMemcpy(values, device, sizeof(values), cudaMemcpyDeviceToHost) == cudaSuccess
+            && std::fabs(values[0] - 64.0f / 127.0f) < 1e-6f
+            && std::fabs(values[63] + 2.0f) < 1e-6f
+            && values[64] == 3.0f && values[127] == 127.0f;
+    }
+    cudaFree(device);
+    return passed;
+}
 
 bool test_bf16_tensor_core_accuracy() {
     constexpr int M = 32, N = 16, K = 32;
@@ -131,7 +301,10 @@ bool test_nvfp4_tensor_core_smoke() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--sq10-directory") {
+        return test_sq10_expert_directory(argv[2]) ? 0 : 1;
+    }
     inkling2::OsRuntime os;
     if (!os.initialize()) {
         IK_LOG_ERROR("Test", "OsRuntime init failed");
@@ -140,11 +313,15 @@ int main() {
 
     int failed = 0;
     if (!test_bf16_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: BF16 TC"); ++failed; }
+    if (!test_bf16_decode_projection())  { IK_LOG_ERROR("Test", "FAIL: BF16 decode projection"); ++failed; }
     if (!test_int8_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: INT8 TC"); ++failed; }
     if (!test_nvfp4_tensor_core_smoke())   { IK_LOG_ERROR("Test", "FAIL: NVFP4 TC"); ++failed; }
+    if (!test_relative_logits())         { IK_LOG_ERROR("Test", "FAIL: relative logits"); ++failed; }
+    if (!test_grouped_q8_tensor_core()) { IK_LOG_ERROR("Test", "FAIL: grouped Q8 Tensor Core"); ++failed; }
+    if (!test_q8_group_rounding())       { IK_LOG_ERROR("Test", "FAIL: Q8 group rounding"); ++failed; }
 
     if (failed == 0) {
-        IK_LOG_INFO("Test", "ALL CUDA 13.5 sm_120a TENSOR CORE TESTS PASSED!");
+        IK_LOG_INFO("Test", "All CUDA 13.5 sm_120a tests passed");
     }
     return failed;
 }

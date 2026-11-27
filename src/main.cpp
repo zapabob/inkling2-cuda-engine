@@ -2,21 +2,93 @@
 #include "inkling2/logging.hpp"
 #include "inkling2/tokenizer.hpp"
 
+#include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 void log_usage() {
     IK_LOG_INFO("CLI", "Usage: inkling2-engine <command> [options]");
+    IK_LOG_INFO("CLI", "  bench-replay <path.strata> <csv-token-ids> Measure identical inputs for kernel comparisons");
     IK_LOG_INFO("CLI", "  bench-tc                                   Run CUDA 13.5 sm_120a Tensor Core benchmark (BF16/INT8/NVFP4)");
     IK_LOG_INFO("CLI", "  inspect <path.strata>                      Inspect .strata v1.1 header, manifest, and expert distribution");
     IK_LOG_INFO("CLI", "  bench <path.strata> [tokens=16]            Load SC117 model with 3-Tier Cache and benchmark 48-layer looped decode");
     IK_LOG_INFO("CLI", "  generate <path.strata> <prompt> [max=16]   Run BPE tokenized 48-layer native generation (writes text to stdout)");
+    IK_LOG_INFO("CLI", "  generate-token-ids <path.strata>           Generate from token IDs received on stdin");
+}
+
+bool parse_nonnegative(std::string_view s, int& result) {
+    if (s.empty()) return false;
+    const auto end = s.data() + s.size();
+    const auto parsed = std::from_chars(s.data(), end, result);
+    return parsed.ec == std::errc{} && parsed.ptr == end && result >= 0;
+}
+
+bool parse_token_ids(std::string_view text, size_t limit, std::vector<int>& ids) {
+    for (;;) {
+        const auto comma = text.find(',');
+        int id;
+        if (ids.size() >= limit || !parse_nonnegative(text.substr(0, comma), id)) return false;
+        ids.push_back(id);
+        if (comma == std::string_view::npos) return true;
+        text.remove_prefix(comma + 1);
+    }
+}
+
+int generate_from_token_ids(const char* path) {
+    inkling2::EngineOptions opts{};
+    opts.strata_path = path;
+
+    std::string line;
+    for (int c; (c = std::cin.get()) != '\n';) {
+        if (c == EOF || line.size() >= 49152) return 1;
+        line.push_back(static_cast<char>(c));
+    }
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    std::string_view fields{line};
+    const auto first = fields.find('\t');
+    int max_new;
+    if (first == std::string_view::npos || !parse_nonnegative(fields.substr(0, first), max_new)
+        || max_new < 1 || max_new > 128) return 1;
+    fields.remove_prefix(first + 1);
+    const auto second = fields.find('\t');
+    std::vector<int> stop_ids, input_ids;
+    if (second == std::string_view::npos
+        || !parse_token_ids(fields.substr(0, second), 8, stop_ids)
+        || !parse_token_ids(fields.substr(second + 1), static_cast<size_t>(opts.max_seq_len - max_new), input_ids)) return 1;
+
+    inkling2::Inkling2Engine engine;
+    if (!engine.load(opts)) return 2;
+    const int vocab_size = engine.file().config().unpadded_vocab_size;
+    const auto out_of_range = [vocab_size](int id) { return id < 0 || id >= vocab_size; };
+    if (std::any_of(input_ids.begin(), input_ids.end(), out_of_range)
+        || std::any_of(stop_ids.begin(), stop_ids.end(), out_of_range)) return 1;
+
+    int pos = 0, next = -1;
+    for (int id : input_ids) {
+        if (!engine.forward_step(id, pos++, &next)) return 3;
+    }
+    std::vector<int> generated;
+    for (int i = 0; i < max_new; ++i) {
+        if (out_of_range(next)) return 3;
+        if (std::find(stop_ids.begin(), stop_ids.end(), next) != stop_ids.end()) break;
+        generated.push_back(next);
+        if (i + 1 < max_new && !engine.forward_step(next, pos++, &next)) return 3;
+    }
+    std::cout << (generated.size() == static_cast<size_t>(max_new) ? "length" : "stop") << '\t';
+    for (size_t i = 0; i < generated.size(); ++i) {
+        if (i != 0) std::cout << ',';
+        std::cout << generated[i];
+    }
+    std::cout << std::endl;
+    return std::cout ? 0 : 4;
 }
 
 }  // namespace
@@ -28,6 +100,10 @@ int main(int argc, char** argv) {
     }
 
     const std::string cmd = argv[1];
+
+    if (cmd == "generate-token-ids" && argc == 3) {
+        return generate_from_token_ids(argv[2]);
+    }
 
     if (cmd == "bench-tc") {
         inkling2::OsRuntime os;
@@ -59,20 +135,28 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    if (cmd == "bench" && argc >= 3) {
+    if ((cmd == "bench" || cmd == "bench-replay") && argc >= 3) {
         inkling2::EngineOptions opts{};
         opts.strata_path = argv[2];
-        const int n_tokens = (argc >= 4) ? std::atoi(argv[3]) : 16;
+        std::vector<int> replay;
+        if (cmd == "bench-replay" && (argc != 4 || !parse_token_ids(argv[3], 4095, replay))) return 1;
+        const int n_tokens = replay.empty() ? ((argc >= 4) ? std::atoi(argv[3]) : 16) : static_cast<int>(replay.size());
 
         inkling2::Inkling2Engine engine;
         if (!engine.load(opts)) {
             return 2;
         }
         inkling2::DecodeBenchmarkResult res{};
-        if (!engine.benchmark_decode(n_tokens, res)) {
+        if (!engine.benchmark_decode(n_tokens, res, replay)) {
             IK_LOG_ERROR("Bench", "Decode benchmark failed");
             return 3;
         }
+        std::string token_ids;
+        for (int id : res.sampled_tokens) {
+            if (!token_ids.empty()) token_ids += ',';
+            token_ids += std::to_string(id);
+        }
+        IK_LOG_INFO("Bench", "Sampled token IDs: ", token_ids);
         IK_LOG_INFO("Bench",
                     "SC117 ", engine.file().config().build_tier,
                     " 48-logical-layer decode: ",
@@ -80,7 +164,8 @@ int main(int argc, char** argv) {
                     res.ms_per_token, " ms/tok, ", res.tokens_per_sec, " tok/s) | ",
                     "Cache hits: VRAM=", res.cache_stats.vram_hits,
                     " PinnedRAM_DMA=", res.cache_stats.ram_dma_hits,
-                    " DirectNVMe=", res.cache_stats.nvme_hits);
+                    " Origin=", res.cache_stats.nvme_hits, " Scratch NVMe/SATA/USB=", res.cache_stats.scratch_hits[0],
+                    "/", res.cache_stats.scratch_hits[1], "/", res.cache_stats.scratch_hits[2]);
         return 0;
     }
 

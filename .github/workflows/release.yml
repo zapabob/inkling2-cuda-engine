@@ -1,55 +1,23 @@
-name: Release Inkling2 CUDA Engine
+name: Stage Inkling2 CUDA Engine source
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag (e.g. v0.1.0)"
-        required: true
-        default: "v0.1.0"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  package-source-and-release:
-    runs-on: ubuntu-latest
+  source-candidate:
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Determine release tag
-        id: meta
+      - uses: actions/checkout@v4
+      - name: Package the checked-out source and checksum
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Package source tarball and checksum
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          mkdir -p release-dist
-          tar -czf "release-dist/inkling2-cuda-engine-${TAG}-src.tar.gz" \
-            --exclude='.git' \
-            --exclude='release-dist' \
-            .
-          (cd release-dist && sha256sum * > SHA256SUMS-src.txt)
-
-      - name: Publish or update GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" release-dist/* --clobber
-          else
-            gh release create "${TAG}" release-dist/* \
-              --title "Inkling2 CUDA Engine ${TAG}" \
-              --notes "Automated source archive for ${TAG}. Pre-compiled NVIDIA Blackwell (CUDA 13.5 sm_120a) binaries are attached from the local CUDA 13.5 build host."
-          fi
+          mkdir release-dist
+          git archive --format=tar.gz --prefix=inkling2-cuda-engine/ HEAD > release-dist/inkling2-cuda-engine-src.tar.gz
+          (cd release-dist && sha256sum inkling2-cuda-engine-src.tar.gz > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inkling2-cuda-engine-source-candidate
+          path: release-dist/
+          if-no-files-found: error

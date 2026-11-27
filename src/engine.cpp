@@ -2,7 +2,11 @@
 #include "inkling2/cuda_kernels.cuh"
 #include "inkling2/logging.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <cstdlib>
+#include <string_view>
 #include <cmath>
 #include <cstring>
 
@@ -32,6 +36,40 @@ void cuda_free_null(T*& ptr) noexcept {
     }
 }
 
+bool cap_expert_budget(const char* variable, size_t& bytes) {
+    const char* value = std::getenv(variable);
+    if (!value) return true;
+    const std::string_view text(value);
+    unsigned int mib = 0;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, mib);
+    if (result.ec != std::errc{} || result.ptr != end || mib > 1048576) {
+        IK_LOG_ERROR("Engine", "Expected a non-negative MiB limit in ", variable);
+        return false;
+    }
+    bytes = std::min(bytes, size_t{1024 * 1024} * mib);
+    return true;
+}
+
+int expert_bits(QuantFormat format) noexcept {
+    switch (format) {
+    case QuantFormat::S2_K: return 2;
+    case QuantFormat::S3_K: return 3;
+    case QuantFormat::S4_K: return 4;
+    case QuantFormat::S5_K: return 5;
+    default: return 0;
+    }
+}
+
+size_t expert_matrix_bytes(QuantFormat format, size_t rows, size_t width, bool gate_up) {
+    const size_t elements = rows * width;
+    if (format == QuantFormat::MX8) return elements + elements / 32;
+    if (format == QuantFormat::SF4) return elements / 2 + elements / 16 + (gate_up ? 16 : 0);
+    const int bits = expert_bits(format);
+    if (bits == 0) return 0;
+    return (gate_up ? rows / 2 * sizeof(__half) : 0) + elements / 256 * (6 + 32 * bits);
+}
+
 }  // namespace
 
 Inkling2Engine::~Inkling2Engine() {
@@ -39,6 +77,11 @@ Inkling2Engine::~Inkling2Engine() {
 }
 
 void Inkling2Engine::unload() noexcept {
+    if (compute_stream_) cudaStreamSynchronize(compute_stream_);
+    for (auto graph : projection_graphs_) if (graph) cudaGraphExecDestroy(graph);
+    projection_graphs_.clear();
+    cuda_free_null(d_q8_codes_);
+    cuda_free_null(d_q8_scales_);
     expert_cache_.shutdown();
     if (compute_stream_ != nullptr) {
         cudaStreamDestroy(compute_stream_);
@@ -55,11 +98,18 @@ void Inkling2Engine::unload() noexcept {
     cuda_free_null(d_sconv_mlp_);
     cuda_free_null(d_h_);
     cuda_free_null(d_h_prev_pass_);
+    cuda_free_null(d_depth_);
+    cuda_free_null(d_prior_depth_);
+    cuda_free_null(d_prelude_);
+    cuda_free_null(d_messages_);
+    cuda_free_null(d_sub_input_);
+    cuda_free_null(d_dynamic_taps_);
     cuda_free_null(d_norm_);
+    cuda_free_null(d_quantized_input_);
     cuda_free_null(d_sconv_out_);
-    cuda_free_null(d_xq_);
-    cuda_free_null(d_x_scale_);
     cuda_free_null(d_q_);
+    cuda_free_null(d_r_);
+    cuda_free_null(d_rel_logits_);
     cuda_free_null(d_k_);
     cuda_free_null(d_v_);
     cuda_free_null(d_gate_attn_);
@@ -83,7 +133,8 @@ void Inkling2Engine::unload() noexcept {
 
 const uint8_t* Inkling2Engine::trunk_ptr(const std::string& name) const noexcept {
     const TrunkTensorDesc* td = file_.find_trunk_tensor(name);
-    if (td == nullptr || d_trunk_slab_ == nullptr) return nullptr;
+    if (td == nullptr || d_trunk_slab_ == nullptr || td->offset_in_sec0 > trunk_slab_bytes_ ||
+        td->bytes > trunk_slab_bytes_ - td->offset_in_sec0) return nullptr;
     return d_trunk_slab_ + td->offset_in_sec0;
 }
 
@@ -102,6 +153,28 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     }
 
     const auto& cfg = file_.config();
+    if (cfg.num_hidden_layers < 1 || cfg.num_hidden_layers > 64 || cfg.hidden_size < 1 ||
+        cfg.n_layers_per_attn_res_block < 1 || cfg.head_dim != 128 || cfg.hidden_size % 256 != 0 ||
+        cfg.intermediate_size < 1 || cfg.intermediate_size % 128 != 0 ||
+        cfg.num_attention_heads < 1 || cfg.num_key_value_heads < 1 ||
+        cfg.num_attention_heads % cfg.num_key_value_heads != 0 ||
+        cfg.d_rel < 1 || cfg.d_rel > 32 || cfg.rel_extent < 1 || cfg.sconv_kernel_size != 4 ||
+        cfg.loop_core_start < 0 || cfg.loop_core_end <= cfg.loop_core_start ||
+        cfg.loop_core_end > cfg.num_hidden_layers || cfg.loop_num_passes < 1 || cfg.loop_num_passes > 8 ||
+        cfg.loop_gate_rank < 1 || cfg.loop_gate_rank > 64 || cfg.num_experts_per_tok < 1 ||
+        cfg.num_experts_per_tok > 8 || cfg.n_routed_experts < cfg.num_experts_per_tok || cfg.n_routed_experts > 256) {
+        IK_LOG_ERROR("Engine", "Unsupported Inkling-2-Mini model dimensions");
+        return false;
+    }
+    for (const auto& entry : file_.expert_table()) {
+        const size_t gu = expert_matrix_bytes(entry.gu_format, 2 * cfg.intermediate_size, cfg.hidden_size, true);
+        const size_t down = expert_matrix_bytes(entry.d_format, cfg.hidden_size, cfg.intermediate_size, false);
+        if (!gu || !down || entry.gu_bytes != gu || ((gu + down + 4095) & ~size_t{4095}) != entry.total_bytes ||
+            ((entry.gu_format == QuantFormat::SF4) != (entry.d_format == QuantFormat::SF4))) {
+            IK_LOG_ERROR("Engine", "Unsupported expert layout in ", cfg.build_tier);
+            return false;
+        }
+    }
     n_logical_layers_ = cfg.num_hidden_layers +
                         (cfg.loop_core_end - cfg.loop_core_start) * (cfg.loop_num_passes - 1);
 
@@ -138,57 +211,150 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
                 return false;
             }
         }
-        cudaMemcpyAsync(d_trunk_slab_ + done, h_bounce, n, cudaMemcpyHostToDevice, compute_stream_);
-        cudaStreamSynchronize(compute_stream_);
+        const auto copy = cudaMemcpyAsync(d_trunk_slab_ + done, h_bounce, n,
+                                          cudaMemcpyHostToDevice, compute_stream_);
+        const auto complete = cudaStreamSynchronize(compute_stream_);
+        if (copy != cudaSuccess || complete != cudaSuccess) {
+            IK_LOG_ERROR("Engine", "CUDA trunk upload failed: ",
+                         cudaGetErrorString(copy != cudaSuccess ? copy : complete));
+            OsRuntime::free_pinned_aligned(h_bounce);
+            unload();
+            return false;
+        }
     }
     OsRuntime::free_pinned_aligned(h_bounce);
 
     // Resolve per-layer trunk pointers
+    const auto f32_weight = [this](const std::string& key) {
+        return reinterpret_cast<const float*>(trunk_ptr(key));
+    };
+    const auto attention_projection = [this](const std::string& key, int rows, int width) -> AttentionProjection {
+        const auto* tensor = file_.find_trunk_tensor(key);
+        const auto* data = trunk_ptr(key);
+        if (!data || !tensor || tensor->shape.size() != 2 || tensor->shape[0] != rows || tensor->shape[1] != width) {
+            IK_LOG_ERROR("Engine", "Invalid attention projection shape or location: ", key);
+            return {};
+        }
+        const auto elements = static_cast<size_t>(rows) * width;
+        size_t bytes = 0;
+        switch (tensor->format) {
+        case QuantFormat::Q8_ROW: bytes = elements + static_cast<size_t>(rows) * sizeof(float); break;
+        case QuantFormat::BF16: bytes = elements * sizeof(__nv_bfloat16); break;
+        case QuantFormat::F32: bytes = elements * sizeof(float); break;
+        default: break;
+        }
+        if (bytes == 0 || tensor->bytes != bytes) {
+            IK_LOG_ERROR("Engine", "Invalid attention projection format or byte count: ", key);
+            return {};
+        }
+        return {data, tensor->format};
+    };
+    const int model_width = cfg.hidden_size;
+    const int query_width = cfg.num_attention_heads * cfg.head_dim;
+    const int kv_width = cfg.num_key_value_heads * cfg.head_dim;
     layers_.resize(static_cast<size_t>(cfg.num_hidden_layers));
     for (int l = 0; l < cfg.num_hidden_layers; ++l) {
         const std::string pfx = "model.llm.layers." + std::to_string(l) + ".";
         auto& lw = layers_[static_cast<size_t>(l)];
-        lw.attn_norm      = trunk_ptr(pfx + "attn_norm.weight");
+        const bool local = cfg.is_local_layer[static_cast<size_t>(l)];
+        if (local) {
+            lw.input_norm.fill(f32_weight(pfx + "attn_norm.weight"));
+        } else {
+            lw.input_norm = {f32_weight(pfx + "q_input_norm.weight"), f32_weight(pfx + "k_input_norm.weight"),
+                             f32_weight(pfx + "v_input_norm.weight")};
+            lw.k_dynamic = f32_weight(pfx + "attn.k_sconv.weight_proj");
+            lw.v_dynamic = f32_weight(pfx + "attn.v_sconv.weight_proj");
+        }
+        if (l > 0) lw.attn_queries = f32_weight("model.llm.attn_res.attn_queries." + std::to_string(l - 1));
+        lw.mlp_query = f32_weight("model.llm.attn_res.mlp_queries." + std::to_string(l));
         lw.attn_sconv     = trunk_ptr(pfx + "attn_sconv.weight");
-        lw.wq_du          = trunk_ptr(pfx + "attn.wq_du.weight");
-        lw.wk_dv          = trunk_ptr(pfx + "attn.wk_dv.weight");
-        lw.wv_dv          = trunk_ptr(pfx + "attn.wv_dv.weight");
-        lw.wo_ud          = trunk_ptr(pfx + "attn.wo_ud.weight");
-        lw.gate_attn      = trunk_ptr(pfx + "attn.gate_attn.weight");
+        lw.wq_du          = attention_projection(pfx + "attn.wq_du.weight", query_width, model_width);
+        lw.wr_du          = attention_projection(pfx + "attn.wr_du.weight", cfg.num_attention_heads * cfg.d_rel, model_width);
+        lw.rel_proj       = reinterpret_cast<const float*>(trunk_ptr(pfx + "attn.rel_logits_proj.proj"));
+        const auto get_clip = [&](const char* suffix, int width, bool& shared) -> const float* {
+            const std::string name = pfx + suffix;
+            const auto* tensor = file_.find_trunk_tensor(name);
+            if (!tensor || tensor->format != QuantFormat::F32) return nullptr;
+            const size_t shared_bytes = static_cast<size_t>(width) * sizeof(float);
+            shared = tensor->bytes == shared_bytes;
+            if (!shared && tensor->bytes != shared_bytes * cfg.num_attention_heads) return nullptr;
+            return reinterpret_cast<const float*>(trunk_ptr(name));
+        };
+        lw.q_scale = get_clip("attn.q_l2_clip.scale", cfg.head_dim, lw.q_scale_shared);
+        lw.r_scale = get_clip("attn.rel_l2_clip.scale", cfg.d_rel, lw.r_scale_shared);
+        lw.wk_dv          = attention_projection(pfx + "attn.wk_dv.weight", kv_width, model_width);
+        lw.wv_dv          = attention_projection(pfx + "attn.wv_dv.weight", kv_width, model_width);
+        lw.wo_ud          = attention_projection(pfx + "attn.wo_ud.weight", model_width, query_width);
+        lw.gate_attn      = attention_projection(pfx + "attn.gate_attn.weight", query_width, model_width);
         lw.attn_sink_proj = trunk_ptr(pfx + "attn.attn_sink_proj.weight");
-        lw.k_sconv        = trunk_ptr(pfx + "attn.k_sconv.weight");
-        lw.v_sconv        = trunk_ptr(pfx + "attn.v_sconv.weight");
+        lw.k_sconv        = trunk_ptr(pfx + (local ? "attn.k_sconv.weight" : "attn.k_sconv.static_w"));
+        lw.v_sconv        = trunk_ptr(pfx + (local ? "attn.v_sconv.weight" : "attn.v_sconv.static_w"));
         lw.mlp_norm       = trunk_ptr(pfx + "mlp_norm.weight");
         lw.mlp_sconv      = trunk_ptr(pfx + "mlp_sconv.weight");
         lw.router_w       = trunk_ptr(pfx + "mlp.gate.weight");
         lw.router_b       = trunk_ptr(pfx + "mlp.gate.bias");
         if (l >= cfg.loop_core_start && l < cfg.loop_core_end) {
-            lw.ctrl_attn_down   = trunk_ptr(pfx + "controllers.attn.down_weight");
-            lw.ctrl_attn_forget = trunk_ptr(pfx + "controllers.attn.forget_weight");
-            lw.ctrl_attn_gain   = trunk_ptr(pfx + "controllers.attn.gain_weight");
-            lw.ctrl_mlp_down    = trunk_ptr(pfx + "controllers.mlp.down_weight");
-            lw.ctrl_mlp_forget  = trunk_ptr(pfx + "controllers.mlp.forget_weight");
-            lw.ctrl_mlp_gain    = trunk_ptr(pfx + "controllers.mlp.gain_weight");
+            const std::array names{"attn", "k", "v", "mlp"};
+            for (size_t index = 0; index < names.size(); ++index) {
+                const std::string controller = pfx + "controllers." + names[index];
+                lw.controllers[index] = {f32_weight(controller + ".down_weight"),
+                                         f32_weight(controller + ".forget_weight"),
+                                         f32_weight(controller + ".gain_weight")};
+                const auto& weights = lw.controllers[index];
+                if (cfg.loop_num_passes > 1 && (!weights.down || !weights.forget || !weights.gain)) {
+                    IK_LOG_ERROR("Engine", "Missing cross-pass controller: ", controller);
+                    unload();
+                    return false;
+                }
+            }
+        }
+        if ((l > 0 && !lw.attn_queries) || !lw.mlp_query || !lw.input_norm[0] || !lw.input_norm[1] ||
+            !lw.input_norm[2] || !lw.attn_sconv || !lw.k_sconv || !lw.v_sconv || (!local && (!lw.k_dynamic || !lw.v_dynamic)) ||
+            !lw.wq_du || !lw.wk_dv || !lw.wv_dv || !lw.wo_ud || !lw.wr_du || !lw.rel_proj || !lw.gate_attn ||
+            !lw.attn_sink_proj || !lw.mlp_norm || !lw.mlp_sconv || !lw.router_w || !lw.router_b) {
+            IK_LOG_ERROR("Engine", "Incomplete layer weights: ", l);
+            unload();
+            return false;
         }
     }
+    const auto* embedding = file_.find_trunk_tensor("model.llm.embed.weight");
+    if (!embedding || (embedding->format != QuantFormat::BF16 && embedding->format != QuantFormat::Q8_ROW)) return false;
+    embed_fmt_ = embedding->format;
     d_embed_ = trunk_ptr("model.llm.embed.weight");
     d_embed_norm_ = trunk_ptr("model.llm.embed_norm.weight");
     d_final_norm_ = trunk_ptr("model.llm.norm.weight");
+    d_final_query_ = f32_weight("model.llm.attn_res.output_query");
+    d_cross_queries_ = f32_weight("model.llm.middle_cycle_cross_pass_queries");
+    d_cross_kv_queries_ = f32_weight("model.llm.middle_cycle_cross_pass_kv_queries");
     if (const TrunkTensorDesc* un = file_.find_trunk_tensor("model.llm.unembed.weight")) {
-        d_unembed_ = d_trunk_slab_ + un->offset_in_sec0;
+        d_unembed_ = trunk_ptr("model.llm.unembed.weight");
         unembed_fmt_ = un->format;
+    }
+    if (!d_embed_ || !d_embed_norm_ || !d_final_norm_ || !d_final_query_ || !d_unembed_ ||
+        (unembed_fmt_ != QuantFormat::S6_K && unembed_fmt_ != QuantFormat::BF16) || (cfg.loop_num_passes > 1 && (!d_cross_queries_ || !d_cross_kv_queries_))) {
+        IK_LOG_ERROR("Engine", "Incomplete model embedding, output or loop weights");
+        unload();
+        return false;
     }
 
     // 2. Allocate per-pass isolated K8V8 KV cache + SConv-4 states + scratchpads
     const int D = cfg.hidden_size;
-    const int Q_dim = cfg.num_attention_heads * cfg.head_dim;
     const int KV_dim = cfg.num_key_value_heads * cfg.head_dim;
     const size_t kv_elems = static_cast<size_t>(n_logical_layers_) * cfg.num_key_value_heads *
                             opts.max_seq_len * cfg.head_dim;
     const size_t kv_scale_elems = static_cast<size_t>(n_logical_layers_) * cfg.num_key_value_heads *
                                   opts.max_seq_len;
 
+    const auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        return value && std::string_view(value) == "1";
+    };
+    use_q8_tensor_cores_ = enabled("INKLING2_Q8_TENSOR_CORES");
+    if (enabled("INKLING2_CUDA_GRAPHS")) projection_graphs_.resize(n_logical_layers_, nullptr);
+    const auto q8_width = std::max(D, cfg.num_attention_heads * cfg.head_dim);
     const bool alloc_ok =
+        (!use_q8_tensor_cores_ || (cuda_alloc_zero(&d_q8_codes_, q8_width) &&
+                                   cuda_alloc_zero(&d_q8_scales_, q8_width / 64))) &&
         cuda_alloc_zero(&d_k_cache_, kv_elems) &&
         cuda_alloc_zero(&d_k_scales_, kv_scale_elems) &&
         cuda_alloc_zero(&d_v_cache_, kv_elems) &&
@@ -199,16 +365,23 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
         cuda_alloc_zero(&d_sconv_mlp_, static_cast<size_t>(n_logical_layers_) * D * 3) &&
         cuda_alloc_zero(&d_h_, D) &&
         cuda_alloc_zero(&d_h_prev_pass_, D) &&
+        cuda_alloc_zero(&d_depth_, static_cast<size_t>(cfg.num_hidden_layers) * D) &&
+        cuda_alloc_zero(&d_prior_depth_, static_cast<size_t>(cfg.num_hidden_layers) * D) &&
+        cuda_alloc_zero(&d_prelude_, D) &&
+        cuda_alloc_zero(&d_messages_, static_cast<size_t>(4) * D) &&
+        cuda_alloc_zero(&d_sub_input_, static_cast<size_t>(3) * D) &&
+        cuda_alloc_zero(&d_dynamic_taps_, static_cast<size_t>(2 * 4) * cfg.num_key_value_heads) &&
         cuda_alloc_zero(&d_norm_, D) &&
+        cuda_alloc_zero(&d_quantized_input_, std::max(D, cfg.num_attention_heads * cfg.head_dim)) &&
         cuda_alloc_zero(&d_sconv_out_, D) &&
-        cuda_alloc_zero(&d_xq_, std::max(D, Q_dim)) &&
-        cuda_alloc_zero(&d_x_scale_, 1) &&
-        cuda_alloc_zero(&d_q_, Q_dim) &&
+        cuda_alloc_zero(&d_q_, static_cast<size_t>(cfg.num_attention_heads) * cfg.head_dim) &&
+        cuda_alloc_zero(&d_r_, static_cast<size_t>(cfg.num_attention_heads) * cfg.d_rel) &&
+        cuda_alloc_zero(&d_rel_logits_, static_cast<size_t>(cfg.num_attention_heads) * cfg.rel_extent) &&
         cuda_alloc_zero(&d_k_, KV_dim) &&
         cuda_alloc_zero(&d_v_, KV_dim) &&
-        cuda_alloc_zero(&d_gate_attn_, Q_dim) &&
+        cuda_alloc_zero(&d_gate_attn_, static_cast<size_t>(cfg.num_attention_heads) * cfg.head_dim) &&
         cuda_alloc_zero(&d_sink_logits_, cfg.num_attention_heads) &&
-        cuda_alloc_zero(&d_attn_out_, Q_dim) &&
+        cuda_alloc_zero(&d_attn_out_, static_cast<size_t>(cfg.num_attention_heads) * cfg.head_dim) &&
         cuda_alloc_zero(&d_proj_out_, D) &&
         cuda_alloc_zero(&d_router_logits_, cfg.n_routed_experts) &&
         cuda_alloc_zero(&d_top_ids_, cfg.num_experts_per_tok) &&
@@ -230,20 +403,25 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     }
 
     // 3. Compute remaining WDDM-safe VRAM budget and OS-safe RAM budget for 3-Tier Expert Cache
-    const size_t vram_budget = os_.recommended_vram_budget_bytes(opts.vram_reserve_mib);
+    size_t vram_budget = os_.recommended_vram_budget_bytes(opts.vram_reserve_mib);
     const auto live_hw = os_.probe_hardware();
     const size_t os_safe_ram = static_cast<size_t>(static_cast<double>(live_hw.ram_avail_bytes) * 0.55);
-    const size_t ram_budget = std::min(opts.ram_budget_mib * 1024ULL * 1024ULL, os_safe_ram);
+    size_t ram_budget = std::min(opts.ram_budget_mib * size_t{1024 * 1024}, os_safe_ram);
+    if (!cap_expert_budget("INKLING2_EXPERT_VRAM_MIB", vram_budget) ||
+        !cap_expert_budget("INKLING2_EXPERT_RAM_MIB", ram_budget)) return false;
     if (!expert_cache_.initialize(file_, vram_budget, ram_budget)) {
         unload();
         return false;
     }
 
+    IK_LOG_INFO("Engine", "CUDA graph projections=", projection_graphs_.empty() ? "off" : "on",
+                ", Q8_ROW INT8 Tensor Core=", use_q8_tensor_cores_ ? "on" : "off");
     IK_LOG_INFO("Engine", "SC117 ", cfg.build_tier, " engine loaded and ready (max_seq=", opts.max_seq_len, ")");
     return true;
 }
 
-bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int pos, bool apply_loop_ctrl) {
+bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int pos,
+                                           int& depth_count, int prior_depth_count) {
     const auto& cfg = file_.config();
     const auto& lw = layers_[static_cast<size_t>(layer_id)];
     const int D = cfg.hidden_size;
@@ -251,43 +429,95 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
     const int KV_dim = cfg.num_key_value_heads * cfg.head_dim;
     const int FF = cfg.intermediate_size;
 
-    // Cross-pass gated rank-64 loop controller (passes 1 & 2 of Loop Core layers 6..17)
-    if (apply_loop_ctrl && lw.ctrl_attn_down && lw.ctrl_attn_forget && lw.ctrl_attn_gain) {
-        kernels::launch_loop_controller_rank64(
-            d_h_, d_h_prev_pass_,
-            reinterpret_cast<const float*>(lw.ctrl_attn_down),
-            reinterpret_cast<const float*>(lw.ctrl_attn_forget),
-            reinterpret_cast<const float*>(lw.ctrl_attn_gain),
-            d_h_, D, cfg.loop_gate_rank, compute_stream_);
-    }
+    const bool local = cfg.is_local_layer[static_cast<size_t>(layer_id)];
+    const bool cross_pass = prior_depth_count >= 0;
+    const auto apply_controller = [&](float* input, size_t index) {
+        if (!cross_pass) return;
+        const auto& weights = lw.controllers[index];
+        kernels::launch_loop_controller_rank64(input, d_messages_ + index * D, weights.down,
+            weights.forget, weights.gain, input, D, cfg.loop_gate_rank, compute_stream_);
+    };
+    const auto project = [&](AttentionProjection weights, const float* input, float* output, int rows, int columns) {
+        switch (weights.format) {
+        case QuantFormat::Q8_ROW:
+            if (use_q8_tensor_cores_) {
+                kernels::launch_gemv_q8_group_tc(weights.data, d_q8_codes_, d_q8_scales_,
+                                                 output, rows, columns, compute_stream_);
+            } else {
+                kernels::launch_gemv_q8_row_f32(weights.data, d_quantized_input_, output, rows, columns, compute_stream_);
+            }
+            break;
+        case QuantFormat::BF16:
+            kernels::launch_gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(weights.data),
+                                     input, output, rows, columns, compute_stream_);
+            break;
+        case QuantFormat::F32:
+            kernels::launch_gemv_f32(reinterpret_cast<const float*>(weights.data), nullptr,
+                                    input, output, rows, columns, compute_stream_);
+            break;
+        default:
+            break; // Only validated formats reach the forward pass.
+        }
+    };
 
-    // 1. Attention RMSNorm + SConv-4 + Q/K/V/Gate/Sink projections
-    kernels::launch_rmsnorm(d_h_, reinterpret_cast<const float*>(lw.attn_norm), d_norm_, D, cfg.rms_norm_eps, compute_stream_);
-    if (lw.attn_sconv) {
-        float* st = d_sconv_attn_ + static_cast<size_t>(logical_slot) * D * 3;
-        kernels::launch_sconv4_step(d_norm_, reinterpret_cast<const float*>(lw.attn_sconv), st, d_sconv_out_, D, compute_stream_);
+    const auto project_inputs = [&] {
+        if (cross_pass) {
+            const auto offset = static_cast<size_t>(2 * (layer_id - cfg.loop_core_start)) * D;
+            const std::array queries{d_cross_queries_ + offset, d_cross_kv_queries_ + offset,
+                                     d_cross_kv_queries_ + offset + D, d_cross_queries_ + offset + D};
+            for (size_t index = 0; index < queries.size(); ++index) {
+                kernels::launch_depth_mix(d_prior_depth_, prior_depth_count, d_h_prev_pass_, queries[index],
+                                          d_messages_ + index * D, D, compute_stream_);
+            }
+        }
+        for (size_t index = 0; index < lw.input_norm.size(); ++index) {
+            float* input = d_sub_input_ + index * D;
+            if (lw.attn_queries) {
+                const float* query = lw.attn_queries + (local ? 0 : index * D);
+                kernels::launch_depth_mix(d_depth_, depth_count, d_h_, query, input, D, compute_stream_);
+            } else {
+                cudaMemcpyAsync(input, d_h_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
+            }
+            apply_controller(input, index);
+            kernels::launch_rmsnorm(input, lw.input_norm[index], d_norm_, D, cfg.rms_norm_eps, compute_stream_);
+            kernels::launch_round_q8_g64(d_norm_, d_quantized_input_, D, compute_stream_, d_q8_codes_, d_q8_scales_);
+            if (index == 0) {
+                project(lw.wq_du, d_norm_, d_q_, Q_dim, D);
+                project(lw.wr_du, d_norm_, d_r_, cfg.num_attention_heads * cfg.d_rel, D);
+                project(lw.gate_attn, d_norm_, d_gate_attn_, Q_dim, D);
+                kernels::launch_gemv_f32(reinterpret_cast<const float*>(lw.attn_sink_proj), nullptr,
+                                         d_norm_, d_sink_logits_, cfg.num_attention_heads, D, compute_stream_);
+            } else {
+                const bool key = index == 1;
+                float* output = key ? d_k_ : d_v_;
+                float* state = key ? d_sconv_k_ : d_sconv_v_;
+                const auto* conv = reinterpret_cast<const float*>(key ? lw.k_sconv : lw.v_sconv);
+                const auto* dynamic = key ? lw.k_dynamic : lw.v_dynamic;
+                project(key ? lw.wk_dv : lw.wv_dv, d_norm_, output, KV_dim, D);
+                if (dynamic) {
+                    kernels::launch_gemv_f32(dynamic, nullptr, d_norm_, d_dynamic_taps_,
+                                             cfg.num_key_value_heads * 4, D, compute_stream_);
+                }
+                kernels::launch_sconv4_step(output, conv, state + static_cast<size_t>(logical_slot) * KV_dim * 3,
+                    output, KV_dim, compute_stream_, dynamic ? d_dynamic_taps_ : nullptr, cfg.num_key_value_heads);
+            }
+        }
+    };
+    if (projection_graphs_.empty()) {
+        project_inputs();
     } else {
-        cudaMemcpyAsync(d_sconv_out_, d_norm_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
-    }
-
-    kernels::launch_quantize_f32_to_i8(d_sconv_out_, d_xq_, d_x_scale_, D, compute_stream_);
-    if (lw.wq_du)     kernels::launch_gemv_q8_row(lw.wq_du, d_xq_, d_x_scale_, d_q_, Q_dim, D, compute_stream_);
-    if (lw.wk_dv)     kernels::launch_gemv_q8_row(lw.wk_dv, d_xq_, d_x_scale_, d_k_, KV_dim, D, compute_stream_);
-    if (lw.wv_dv)     kernels::launch_gemv_q8_row(lw.wv_dv, d_xq_, d_x_scale_, d_v_, KV_dim, D, compute_stream_);
-    if (lw.gate_attn) kernels::launch_gemv_q8_row(lw.gate_attn, d_xq_, d_x_scale_, d_gate_attn_, Q_dim, D, compute_stream_);
-    if (lw.attn_sink_proj) {
-        kernels::launch_gemv_f32(reinterpret_cast<const float*>(lw.attn_sink_proj), nullptr,
-                                 d_sconv_out_, d_sink_logits_, cfg.num_attention_heads, D, compute_stream_);
-    }
-
-    // K/V causal short-conv
-    if (lw.k_sconv) {
-        float* st = d_sconv_k_ + static_cast<size_t>(logical_slot) * KV_dim * 3;
-        kernels::launch_sconv4_step(d_k_, reinterpret_cast<const float*>(lw.k_sconv), st, d_k_, KV_dim, compute_stream_);
-    }
-    if (lw.v_sconv) {
-        float* st = d_sconv_v_ + static_cast<size_t>(logical_slot) * KV_dim * 3;
-        kernels::launch_sconv4_step(d_v_, reinterpret_cast<const float*>(lw.v_sconv), st, d_v_, KV_dim, compute_stream_);
+        // Each logical layer has fixed depth counts and persistent buffers across token positions.
+        auto& executable = projection_graphs_[static_cast<size_t>(logical_slot)];
+        if (!executable) {
+            cudaGraph_t graph = nullptr;
+            if (cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+            project_inputs();
+            if (cudaStreamEndCapture(compute_stream_, &graph) != cudaSuccess || !graph) return false;
+            const auto compiled = cudaGraphInstantiate(&executable, graph, 0);
+            cudaGraphDestroy(graph);
+            if (compiled != cudaSuccess) return false;
+        }
+        if (cudaGraphLaunch(executable, compute_stream_) != cudaSuccess) return false;
     }
 
     // Append to per-pass isolated K8V8 KV cache + FlashDecoding GQA
@@ -301,57 +531,58 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
         cfg.num_key_value_heads, cfg.head_dim, pos, opts_.max_seq_len,
         cfg.qk_l2_clip_threshold, cfg.rms_norm_eps, compute_stream_);
 
-    const int win = (layer_id < static_cast<int>(cfg.is_local_layer.size()) && cfg.is_local_layer[static_cast<size_t>(layer_id)])
-                        ? cfg.sliding_window_size
-                        : 0;
+    const int win = local ? cfg.sliding_window_size : 0;
+    float tau = 1.0f;
+    if (win <= 0 && pos + 1 > cfg.log_scaling_n_floor) {
+        tau += cfg.log_scaling_alpha * std::log(static_cast<float>(pos + 1) / cfg.log_scaling_n_floor);
+    }
+    kernels::launch_relative_logits(d_r_, lw.r_scale, lw.r_scale_shared, lw.rel_proj,
+        d_rel_logits_, cfg.num_attention_heads, cfg.d_rel, cfg.rel_extent,
+        cfg.rel_l2_clip_threshold, tau, compute_stream_);
 
     kernels::launch_gqa_decode_k8v8(
-        d_q_, lw.gate_attn ? d_gate_attn_ : nullptr, lw.attn_sink_proj ? d_sink_logits_ : nullptr,
+        d_q_, lw.q_scale, lw.q_scale_shared, d_rel_logits_, cfg.rel_extent, d_gate_attn_, d_sink_logits_,
         d_k_cache_ + kv_slot_off, d_k_scales_ + ks_slot_off,
         d_v_cache_ + kv_slot_off, d_v_scales_ + ks_slot_off,
         d_attn_out_,
         cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim,
         pos + 1, opts_.max_seq_len, win,
-        cfg.qk_l2_clip_threshold, cfg.log_scaling_n_floor, cfg.log_scaling_alpha, compute_stream_);
+        cfg.qk_l2_clip_threshold, tau, compute_stream_);
 
-    // Output projection wo_ud + residual
-    if (lw.wo_ud) {
-        kernels::launch_quantize_f32_to_i8(d_attn_out_, d_xq_, d_x_scale_, Q_dim, compute_stream_);
-        kernels::launch_gemv_q8_row(lw.wo_ud, d_xq_, d_x_scale_, d_proj_out_, D, Q_dim, compute_stream_);
-        kernels::launch_weighted_add(d_h_, d_proj_out_, 1.0f, D, compute_stream_);
-    }
-
-    // 2. MoE Block: RMSNorm + SConv-4 + Router Top-8 + Tiered Expert Dispatch
-    if (apply_loop_ctrl && lw.ctrl_mlp_down && lw.ctrl_mlp_forget && lw.ctrl_mlp_gain) {
-        kernels::launch_loop_controller_rank64(
-            d_h_, d_h_prev_pass_,
-            reinterpret_cast<const float*>(lw.ctrl_mlp_down),
-            reinterpret_cast<const float*>(lw.ctrl_mlp_forget),
-            reinterpret_cast<const float*>(lw.ctrl_mlp_gain),
-            d_h_, D, cfg.loop_gate_rank, compute_stream_);
-    }
-
-    kernels::launch_rmsnorm(d_h_, reinterpret_cast<const float*>(lw.mlp_norm), d_norm_, D, cfg.rms_norm_eps, compute_stream_);
-    if (lw.mlp_sconv) {
-        float* st = d_sconv_mlp_ + static_cast<size_t>(logical_slot) * D * 3;
-        kernels::launch_sconv4_step(d_norm_, reinterpret_cast<const float*>(lw.mlp_sconv), st, d_sconv_out_, D, compute_stream_);
+    kernels::launch_round_q8_g64(d_attn_out_, d_quantized_input_, Q_dim, compute_stream_, d_q8_codes_, d_q8_scales_);
+    project(lw.wo_ud, d_attn_out_, d_proj_out_, D, Q_dim);
+    kernels::launch_sconv4_step(d_proj_out_, reinterpret_cast<const float*>(lw.attn_sconv),
+        d_sconv_attn_ + static_cast<size_t>(logical_slot) * D * 3, d_sconv_out_, D, compute_stream_);
+    if (layer_id % cfg.n_layers_per_attn_res_block == 0) {
+        cudaMemcpyAsync(d_depth_ + static_cast<size_t>(depth_count++) * D, d_h_, D * sizeof(float),
+                        cudaMemcpyDeviceToDevice, compute_stream_);
+        cudaMemcpyAsync(d_h_, d_sconv_out_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
     } else {
-        cudaMemcpyAsync(d_sconv_out_, d_norm_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
+        kernels::launch_weighted_add(d_h_, d_sconv_out_, 1.0f, D, compute_stream_);
     }
+
+    kernels::launch_depth_mix(d_depth_, depth_count, d_h_, lw.mlp_query, d_sub_input_, D, compute_stream_);
+    apply_controller(d_sub_input_, 3);
+    kernels::launch_rmsnorm(d_sub_input_, reinterpret_cast<const float*>(lw.mlp_norm), d_norm_, D,
+                            cfg.rms_norm_eps, compute_stream_);
 
     if (lw.router_w) {
         kernels::launch_gemv_f32(reinterpret_cast<const float*>(lw.router_w),
-                                 reinterpret_cast<const float*>(lw.router_b),
-                                 d_sconv_out_, d_router_logits_, cfg.n_routed_experts, D, compute_stream_);
-        kernels::launch_moe_top8_route(d_router_logits_, d_top_ids_, d_top_weights_,
+                                 nullptr, d_norm_, d_router_logits_, cfg.n_routed_experts, D, compute_stream_);
+        kernels::launch_moe_top8_route(d_router_logits_, reinterpret_cast<const float*>(lw.router_b),
+                                       d_top_ids_, d_top_weights_,
                                        cfg.n_routed_experts, cfg.num_experts_per_tok,
                                        cfg.route_scale, compute_stream_);
 
-        cudaMemcpyAsync(h_top_ids_, d_top_ids_, cfg.num_experts_per_tok * sizeof(int),
-                        cudaMemcpyDeviceToHost, compute_stream_);
-        cudaMemcpyAsync(h_top_weights_, d_top_weights_, cfg.num_experts_per_tok * sizeof(float),
-                        cudaMemcpyDeviceToHost, compute_stream_);
-        cudaStreamSynchronize(compute_stream_);
+        const auto ids_copy = cudaMemcpyAsync(h_top_ids_, d_top_ids_, cfg.num_experts_per_tok * sizeof(int),
+                                              cudaMemcpyDeviceToHost, compute_stream_);
+        const auto weights_copy = cudaMemcpyAsync(h_top_weights_, d_top_weights_, cfg.num_experts_per_tok * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, compute_stream_);
+        const auto routed = cudaStreamSynchronize(compute_stream_);
+        if (ids_copy != cudaSuccess || weights_copy != cudaSuccess || routed != cudaSuccess) {
+            IK_LOG_ERROR("Engine", "Could not read MoE routing results at layer ", layer_id);
+            return false;
+        }
 
         const uint8_t* exp_ptrs[8]{};
         const ExpertIndexEntry* exp_descs[8]{};
@@ -360,32 +591,49 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
             return false;
         }
 
+        cudaMemsetAsync(d_proj_out_, 0, D * sizeof(float), compute_stream_);
+        kernels::launch_round_q8_g64(d_norm_, d_quantized_input_, D, compute_stream_);
         for (int k = 0; k < cfg.num_experts_per_tok; ++k) {
-            const uint8_t* gu_ptr = exp_ptrs[k];
-            const uint8_t* dn_ptr = exp_ptrs[k] + exp_descs[k]->gu_bytes;
+            const uint8_t* body = exp_ptrs[k];
+            const uint8_t* dn_ptr = body + exp_descs[k]->gu_bytes;
+            const float* outer_scales = reinterpret_cast<const float*>(body);
+            const __half* feature_scales = nullptr;
 
             // Gate + Up projection
             if (exp_descs[k]->gu_format == QuantFormat::SF4) {
-                kernels::launch_gemv_sf4_nvfp4(gu_ptr, d_sconv_out_, d_exp_gu_, FF * 2, D, compute_stream_);
+                kernels::launch_gemv_sf4_nvfp4(body + 4 * sizeof(float), outer_scales, 0,
+                    d_norm_, d_exp_gu_, FF * 2, D, compute_stream_);
+            } else if (exp_descs[k]->gu_format == QuantFormat::MX8) {
+                kernels::launch_gemv_mx8(body, d_norm_, d_exp_gu_, FF * 2, D, compute_stream_);
             } else {
-                const int bpw = (exp_descs[k]->gu_format == QuantFormat::S2_K) ? 2 : 3;
-                kernels::launch_gemv_strata_quant(gu_ptr, bpw, d_sconv_out_, d_exp_gu_, FF * 2, D, compute_stream_);
+                const int bpw = expert_bits(exp_descs[k]->gu_format);
+                feature_scales = reinterpret_cast<const __half*>(body);
+                kernels::launch_gemv_strata_quant(body + FF * sizeof(__half), bpw, 1,
+                    d_quantized_input_, d_exp_gu_, FF * 2, D, compute_stream_);
             }
 
             // Softcapped SwiGLU
-            kernels::launch_softcap_swiglu(d_exp_gu_, d_exp_hidden_, FF,
+            kernels::launch_softcap_swiglu(d_exp_gu_, feature_scales, d_exp_hidden_, FF,
                                            cfg.mlp_gate_softcap, cfg.mlp_up_softcap, compute_stream_);
 
             // Down projection
             if (exp_descs[k]->d_format == QuantFormat::SF4) {
-                kernels::launch_gemv_sf4_nvfp4(dn_ptr, d_exp_hidden_, d_exp_down_, D, FF, compute_stream_);
+                kernels::launch_gemv_sf4_nvfp4(dn_ptr, outer_scales, 2, d_exp_hidden_,
+                    d_exp_down_, D, FF, compute_stream_);
+            } else if (exp_descs[k]->d_format == QuantFormat::MX8) {
+                kernels::launch_gemv_mx8(dn_ptr, d_exp_hidden_, d_exp_down_, D, FF, compute_stream_);
             } else {
-                const int bpw = (exp_descs[k]->d_format == QuantFormat::S2_K) ? 2 : 3;
-                kernels::launch_gemv_strata_quant(dn_ptr, bpw, d_exp_hidden_, d_exp_down_, D, FF, compute_stream_);
+                const int bpw = expert_bits(exp_descs[k]->d_format);
+                kernels::launch_round_q8_g64(d_exp_hidden_, d_exp_hidden_, FF, compute_stream_);
+                kernels::launch_gemv_strata_quant(dn_ptr, bpw, 2, d_exp_hidden_, d_exp_down_,
+                    D, FF, compute_stream_);
             }
 
-            kernels::launch_weighted_add(d_h_, d_exp_down_, h_top_weights_[k], D, compute_stream_);
+            kernels::launch_weighted_add(d_proj_out_, d_exp_down_, h_top_weights_[k], D, compute_stream_);
         }
+        kernels::launch_sconv4_step(d_proj_out_, reinterpret_cast<const float*>(lw.mlp_sconv),
+            d_sconv_mlp_ + static_cast<size_t>(logical_slot) * D * 3, d_sconv_out_, D, compute_stream_);
+        kernels::launch_weighted_add(d_h_, d_sconv_out_, 1.0f, D, compute_stream_);
     }
 
     return true;
@@ -395,58 +643,72 @@ bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
     const auto& cfg = file_.config();
     const int D = cfg.hidden_size;
 
-    // Real Q8_ROW token embedding lookup + embed_norm directly from Section 0 VRAM!
-    if (d_embed_ != nullptr) {
-        kernels::launch_embed_q8_row_lookup(
-            d_embed_,
-            reinterpret_cast<const float*>(d_embed_norm_),
-            d_h_,
-            token_id,
-            cfg.vocab_size,
-            D,
-            cfg.rms_norm_eps,
-            compute_stream_);
-    } else {
-        std::vector<float> h_init(static_cast<size_t>(D));
-        for (int i = 0; i < D; ++i) {
-            h_init[static_cast<size_t>(i)] = 0.02f * std::sin(static_cast<float>((token_id + 1) * (i + 1)) * 0.001f);
-        }
-        cudaMemcpyAsync(d_h_, h_init.data(), D * sizeof(float), cudaMemcpyHostToDevice, compute_stream_);
+    if (!compute_stream_ || token_id < 0 || token_id >= cfg.unpadded_vocab_size || pos < 0 || pos >= opts_.max_seq_len) {
+        return false;
     }
+    const auto lookup = embed_fmt_ == QuantFormat::BF16 ? kernels::launch_embed_bf16_lookup : kernels::launch_embed_q8_row_lookup;
+    lookup(d_embed_, reinterpret_cast<const float*>(d_embed_norm_),
+        d_h_, token_id, cfg.vocab_size, D, cfg.rms_norm_eps, compute_stream_);
 
     int logical_slot = 0;
+    int depth_count = 0;
 
     // Stage 1: Prelude (Layers 0..5)
     for (int l = 0; l < cfg.loop_core_start; ++l) {
-        if (!execute_physical_layer(l, logical_slot++, pos, false)) return false;
+        if (!execute_physical_layer(l, logical_slot++, pos, depth_count, -1)) return false;
     }
 
     // Stage 2: 3-Pass Looped Core (Layers 6..17 x 3 passes = 36 logical layers)
-    cudaMemcpyAsync(d_h_prev_pass_, d_h_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
+    const int prelude_depth = depth_count;
+    cudaMemcpyAsync(d_prelude_, d_h_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
     for (int pass = 0; pass < cfg.loop_num_passes; ++pass) {
-        for (int l = cfg.loop_core_start; l < cfg.loop_core_end; ++l) {
-            if (!execute_physical_layer(l, logical_slot++, pos, pass > 0)) return false;
+        int prior_count = -1;
+        if (pass > 0) {
+            prior_count = std::max(0, depth_count - prelude_depth - 1);
+            if (prior_count > 0) {
+                const auto start = static_cast<size_t>(prelude_depth + 1) * D;
+                cudaMemcpyAsync(d_prior_depth_, d_depth_ + start, static_cast<size_t>(prior_count) * D * sizeof(float),
+                                cudaMemcpyDeviceToDevice, compute_stream_);
+            }
+            cudaMemcpyAsync(d_h_prev_pass_, d_h_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
+            cudaMemcpyAsync(d_h_, d_prelude_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
+            depth_count = prelude_depth;
         }
-        cudaMemcpyAsync(d_h_prev_pass_, d_h_, D * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_);
+        for (int l = cfg.loop_core_start; l < cfg.loop_core_end; ++l) {
+            if (!execute_physical_layer(l, logical_slot++, pos, depth_count, prior_count)) return false;
+        }
     }
 
     // Stage 3: Coda (Layers 18..23)
     for (int l = cfg.loop_core_end; l < cfg.num_hidden_layers; ++l) {
-        if (!execute_physical_layer(l, logical_slot++, pos, false)) return false;
+        if (!execute_physical_layer(l, logical_slot++, pos, depth_count, -1)) return false;
     }
 
     // Final RMSNorm + Unembed + Softcapping + Argmax
-    kernels::launch_rmsnorm(d_h_, reinterpret_cast<const float*>(d_final_norm_), d_norm_, D, cfg.rms_norm_eps, compute_stream_);
-    if (d_unembed_) {
-        kernels::launch_gemv_strata_quant(d_unembed_, 6, d_norm_, d_logits_, cfg.vocab_size, D, compute_stream_);
-        kernels::launch_logit_softcap(d_logits_, cfg.vocab_size, cfg.final_logit_softcapping, compute_stream_);
-        kernels::launch_argmax(d_logits_, d_next_token_, cfg.unpadded_vocab_size, compute_stream_);
-        cudaMemcpyAsync(h_next_token_, d_next_token_, sizeof(int), cudaMemcpyDeviceToHost, compute_stream_);
-        cudaStreamSynchronize(compute_stream_);
-        if (out_next_token) *out_next_token = *h_next_token_;
-    } else if (out_next_token) {
-        *out_next_token = (token_id + 1) % cfg.unpadded_vocab_size;
+    kernels::launch_depth_mix(d_depth_, depth_count, d_h_, d_final_query_, d_sub_input_, D, compute_stream_);
+    kernels::launch_rmsnorm(d_sub_input_, reinterpret_cast<const float*>(d_final_norm_), d_norm_, D,
+                            cfg.rms_norm_eps, compute_stream_);
+    if (unembed_fmt_ == QuantFormat::BF16) {
+        kernels::launch_gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(d_unembed_), d_norm_, d_logits_,
+                                  cfg.vocab_size, D, compute_stream_);
+    } else {
+        kernels::launch_gemv_strata_quant(d_unembed_, 6, 1, d_norm_, d_logits_, cfg.vocab_size, D, compute_stream_);
     }
+    kernels::launch_logit_softcap(d_logits_, cfg.vocab_size, cfg.final_logit_softcapping, compute_stream_);
+    kernels::launch_argmax(d_logits_, d_next_token_, cfg.unpadded_vocab_size, compute_stream_);
+    const cudaError_t copy = cudaMemcpyAsync(h_next_token_, d_next_token_, sizeof(int),
+                                             cudaMemcpyDeviceToHost, compute_stream_);
+    const cudaError_t synchronized = cudaStreamSynchronize(compute_stream_);
+    if (copy != cudaSuccess || synchronized != cudaSuccess) {
+        const cudaError_t error = copy != cudaSuccess ? copy : synchronized;
+        IK_LOG_ERROR("Engine", "Could not read output token: ", cudaGetErrorString(error));
+        return false;
+    }
+    if (*h_next_token_ < 0 || *h_next_token_ >= cfg.unpadded_vocab_size) {
+        IK_LOG_ERROR("Engine", "No finite output logit");
+        return false;
+    }
+    if (out_next_token) *out_next_token = *h_next_token_;
 
     const cudaError_t ce = cudaGetLastError();
     if (ce != cudaSuccess) {
@@ -456,7 +718,8 @@ bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
     return true;
 }
 
-bool Inkling2Engine::benchmark_decode(int n_tokens, DecodeBenchmarkResult& out) {
+bool Inkling2Engine::benchmark_decode(int n_tokens, DecodeBenchmarkResult& out, const std::vector<int>& replay) {
+    if (!replay.empty() && replay.size() != static_cast<size_t>(n_tokens)) return false;
     out = DecodeBenchmarkResult{};
     // Warmup 1 step
     int tok = 1;
@@ -467,7 +730,7 @@ bool Inkling2Engine::benchmark_decode(int n_tokens, DecodeBenchmarkResult& out) 
     const auto t0 = std::chrono::steady_clock::now();
     for (int i = 0; i < n_tokens; ++i) {
         int next_tok = 0;
-        if (!forward_step(tok, i + 1, &next_tok)) {
+        if (!forward_step(replay.empty() ? tok : replay[static_cast<size_t>(i)], i + 1, &next_tok)) {
             return false;
         }
         out.sampled_tokens.push_back(next_tok);

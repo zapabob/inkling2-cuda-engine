@@ -1,0 +1,34 @@
+"""Regression for a real SQ-10 response obtained from the Strata CUDA reference."""
+
+import argparse
+from pathlib import Path
+import subprocess
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("engine", type=Path)
+    parser.add_argument("model", type=Path)
+    args = parser.parse_args()
+    engine = args.engine.resolve(strict=True)
+    model = args.model.resolve(strict=True)
+    if not (model.is_file() and model.suffix == ".strata" and model.with_name("tokenizer.json").is_file()):
+        raise SystemExit("Expected the original SQ-10 .strata weights and sibling tokenizer.json")
+
+    # Strata answered the English arithmetic prompt with 19 ("4"), then 200010
+    # (end of turn). Leave room for more tokens to catch repeated punctuation.
+    inputs = (
+        "200002,200004,34182,279,154554,150628,25,220,15,200010,200000,200004,1775,"
+        "149884,220,17,196986,220,17,30,154710,149899,150130,149876,153297,13,200010,200001,200004"
+    )
+    result = subprocess.run([str(engine), "generate-token-ids", str(model)],
+                            input=f"8\t200006,200010,199999\t{inputs}\n", text=True,
+                            stdout=subprocess.PIPE, timeout=600, check=True)
+    actual = result.stdout.rstrip("\r\n")
+    if actual != "stop\t19":
+        raise SystemExit(f"SQ-10 reference mismatch: expected token 19 followed by a stop, received {actual!r}")
+    print("SQ-10 CUDA reference response passed")
+
+
+if __name__ == "__main__":
+    main()

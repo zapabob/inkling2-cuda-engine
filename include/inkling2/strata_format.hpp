@@ -19,6 +19,8 @@ enum class QuantFormat : uint8_t {
     SF4     = 15,  // Native Blackwell NVFP4 (E2M1 + UE4M3 block-16 + FP32 scale2)
     S3_K    = 5,   // sec[2] code 3
     S2_K    = 6,   // sec[2] code 2
+    MX8     = 16,
+    S5_K    = 9,
     S4_K    = 7,
     S8_0    = 8,
 };
@@ -109,10 +111,11 @@ public:
     const TrunkTensorDesc* find_trunk_tensor(const std::string& name) const noexcept;
     const ExpertIndexEntry& expert_entry(int layer, int expert_id) const;
 
-    uint64_t sec0_file_offset() const noexcept { return sections_.empty() ? 0 : sections_[0].offset; }
-    uint64_t sec0_size() const noexcept { return sections_.empty() ? 0 : sections_[0].size; }
-    uint64_t sec3_file_offset() const noexcept { return sections_.size() > 3 ? sections_[3].offset : 0; }
-    uint64_t sec3_size() const noexcept { return sections_.size() > 3 ? sections_[3].size : 0; }
+    // Legacy accessor names refer to the trunk and expert payload. Their wire section IDs are 1 and 4.
+    uint64_t sec0_file_offset() const noexcept { return sections_.size() > 1 ? sections_[1].offset : 0; }
+    uint64_t sec0_size() const noexcept { return sections_.size() > 1 ? sections_[1].size : 0; }
+    uint64_t sec3_file_offset() const noexcept { return sections_.size() > 4 ? sections_[4].offset : 0; }
+    uint64_t sec3_size() const noexcept { return sections_.size() > 4 ? sections_[4].size : 0; }
 
     /// Read raw trunk tensor bytes from Section 0.
     bool read_trunk_tensor(const TrunkTensorDesc& desc, void* dst) const;
@@ -128,9 +131,6 @@ private:
     std::vector<TrunkTensorDesc> trunk_tensors_;
     std::unordered_map<std::string, size_t> trunk_by_name_;
     std::vector<ExpertIndexEntry> expert_table_;
-    uint64_t manifest_offset_ = 0;
-    uint64_t manifest_size_ = 0;
-    std::array<uint8_t, 32> manifest_sha256_{};
 };
 
 }  // namespace inkling2

@@ -60,7 +60,7 @@ void launch_embed_q8_row_lookup(const uint8_t* embed_q8_row,
 /// Quantize FP32 activation vector x[K] -> INT8 + FP32 scale for Q8_ROW GEMV/GEMM.
 void launch_quantize_f32_to_i8(const float* x, int8_t* x_q, float* x_scale, int K, cudaStream_t stream);
 
-/// Q8_ROW decode GEMV using __dp4a (weight layout: [N, K] int8 followed by [N] float scales).
+/// Q8_ROW decode GEMV using __dp4a ([N] float scales followed by [N, K] int8).
 void launch_gemv_q8_row(const uint8_t* w_q8_row,
                         const int8_t* x_q,
                         const float* x_scale,
@@ -76,16 +76,29 @@ void launch_gemv_f32(const float* W,
                      int N, int K,
                      cudaStream_t stream);
 
-/// Native NVFP4 (SF4) decode GEMV: E2M1 packed weights + UE4M3 block-16 scales + FP32 scale2.
+/// BF16 decode GEMV with FP32 activations and accumulation.
+void launch_gemv_bf16(const __nv_bfloat16* weights, const float* input, float* output,
+                      int rows, int width, cudaStream_t stream);
+
+/// SF4 decode GEMV with packed E2M1 weights, block scales and the expert's outer scale pair.
 void launch_gemv_sf4_nvfp4(const uint8_t* w_blob,
+                           const float* outer_scales,
+                           int outer_index,
                            const float* x,
                            float* y,
                            int N, int K,
                            cudaStream_t stream);
 
 /// Low-bit Strata quantized decode GEMV for S2_K / S3_K / S6_K expert & unembed tensors.
+void launch_embed_bf16_lookup(const uint8_t* table, const float* norm, float* out,
+                              int token, int vocab, int width, float eps, cudaStream_t stream);
+
+void launch_gemv_mx8(const uint8_t* matrix, const float* input, float* output,
+                     int rows, int width, cudaStream_t stream);
+
 void launch_gemv_strata_quant(const uint8_t* w_blob,
                               int bits_per_weight,
+                              int rows_per_group,
                               const float* x,
                               float* y,
                               int N, int K,
@@ -97,13 +110,26 @@ void launch_gemv_strata_quant(const uint8_t* w_blob,
 
 void launch_rmsnorm(const float* x, const float* w, float* y, int D, float eps, cudaStream_t stream);
 
+void launch_depth_mix(const float* blocks, int count, const float* current, const float* query,
+                      float* output, int width, cudaStream_t stream);
+
+void launch_gemv_q8_row_f32(const uint8_t* weights, const float* input, float* output,
+                            int rows, int width, cudaStream_t stream);
+
+void launch_gemv_q8_group_tc(const uint8_t* weights, const int8_t* codes, const float* scales,
+                             float* output, int rows, int width, cudaStream_t stream);
+void launch_round_q8_g64(const float* input, float* output, int width, cudaStream_t stream,
+                         int8_t* codes = nullptr, float* scales = nullptr);
+
 /// Causal depthwise short convolution (kernel_size = 4) single-token step with ring state update.
 void launch_sconv4_step(const float* x,
                         const float* w,
                         float* state,  // [D, 3] previous 3 steps
                         float* y,
                         int D,
-                        cudaStream_t stream);
+                        cudaStream_t stream,
+                        const float* dynamic_taps = nullptr,
+                        int heads = 0);
 
 /// Q/K L2 clipping + Value RMSNorm (no gamma) + K8V8 KV cache append.
 void launch_kv_append_k8v8(const float* k_in,
@@ -120,9 +146,17 @@ void launch_kv_append_k8v8(const float* k_in,
                            float eps,
                            cudaStream_t stream);
 
-/// GQA (24 Q heads, 8 KV heads, head_dim=128) FlashDecoding with K8V8 KV cache,
-/// sliding window (local layers) or log-scaling (global layers), learned sink & gate_attn.
+/// Compute one learned relative logit table from the projected values for this token.
+void launch_relative_logits(const float* r, const float* r_scale, bool shared_scale,
+                            const float* projection, float* logits, int heads, int dim,
+                            int extent, float clip, float tau, cudaStream_t stream);
+
+/// Decode one token with the K8V8 cache, learned sink, gate and relative logits.
 void launch_gqa_decode_k8v8(const float* q,
+                            const float* q_scale,
+                            bool shared_q_scale,
+                            const float* rel_logits,
+                            int rel_extent,
                             const float* gate_attn,
                             const float* sink_logits,
                             const int8_t* k_cache,
@@ -137,8 +171,7 @@ void launch_gqa_decode_k8v8(const float* q,
                             int max_seq,
                             int window_size,
                             float qk_clip_thresh,
-                            float log_n_floor,
-                            float log_alpha,
+                            float tau,
                             cudaStream_t stream);
 
 /// Rank-64 Cross-Pass Loop Controller:
@@ -156,6 +189,7 @@ void launch_loop_controller_rank64(const float* h_cur,
 
 /// Top-8 MoE router from 128 router logits (route_scale = 8.0).
 void launch_moe_top8_route(const float* logits,
+                           const float* bias,
                            int* out_ids,
                            float* out_weights,
                            int n_experts,
@@ -163,8 +197,9 @@ void launch_moe_top8_route(const float* logits,
                            float route_scale,
                            cudaStream_t stream);
 
-/// Softcapped SwiGLU for Inkling-2-Mini MoE (gate_softcap = 4.0, up_softcap = 25.0).
+/// Inkling SITU activation for interleaved gate and up values, with S_K feature compensation.
 void launch_softcap_swiglu(const float* gate_up,
+                           const __half* feature_scales,
                            float* hidden,
                            int intermediate_size,
                            float gate_softcap,

@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -51,7 +52,7 @@ public:
     bool forward_step(int token_id, int pos, int* out_next_token);
 
     /// Run an end-to-end multi-token decode benchmark on the loaded SC117 .strata model.
-    bool benchmark_decode(int n_tokens, DecodeBenchmarkResult& out);
+    bool benchmark_decode(int n_tokens, DecodeBenchmarkResult& out, const std::vector<int>& replay = {});
 
     /// Run Blackwell sm_120a CUDA 13.5 Tensor Core microbenchmarks (BF16 / INT8 / NVFP4).
     static TensorCoreBenchResult benchmark_tensor_cores(int M = 1024, int N = 2304, int K = 2304, int iters = 50);
@@ -59,32 +60,47 @@ public:
     const StrataFile& file() const noexcept { return file_; }
 
 private:
+    struct Controller {
+        const float* down = nullptr;
+        const float* forget = nullptr;
+        const float* gain = nullptr;
+    };
+    struct AttentionProjection {
+        const uint8_t* data = nullptr;
+        QuantFormat format = QuantFormat::Q8_ROW;
+
+        explicit operator bool() const noexcept { return data != nullptr; }
+    };
     struct LayerWeights {
-        const uint8_t* attn_norm = nullptr;
+        std::array<const float*, 3> input_norm{};
+        const float* attn_queries = nullptr;
+        const float* mlp_query = nullptr;
         const uint8_t* attn_sconv = nullptr;
-        const uint8_t* wq_du = nullptr;
-        const uint8_t* wk_dv = nullptr;
-        const uint8_t* wv_dv = nullptr;
-        const uint8_t* wo_ud = nullptr;
-        const uint8_t* gate_attn = nullptr;
+        AttentionProjection wq_du;
+        AttentionProjection wr_du;
+        const float* q_scale = nullptr;
+        const float* r_scale = nullptr;
+        const float* rel_proj = nullptr;
+        bool q_scale_shared = false;
+        bool r_scale_shared = false;
+        AttentionProjection wk_dv;
+        AttentionProjection wv_dv;
+        AttentionProjection wo_ud;
+        AttentionProjection gate_attn;
         const uint8_t* attn_sink_proj = nullptr;
         const uint8_t* k_sconv = nullptr;
         const uint8_t* v_sconv = nullptr;
+        const float* k_dynamic = nullptr;
+        const float* v_dynamic = nullptr;
         const uint8_t* mlp_norm = nullptr;
         const uint8_t* mlp_sconv = nullptr;
         const uint8_t* router_w = nullptr;
         const uint8_t* router_b = nullptr;
-        // Loop Core rank-64 cross-pass controllers (layers 6..17)
-        const uint8_t* ctrl_attn_down = nullptr;
-        const uint8_t* ctrl_attn_forget = nullptr;
-        const uint8_t* ctrl_attn_gain = nullptr;
-        const uint8_t* ctrl_mlp_down = nullptr;
-        const uint8_t* ctrl_mlp_forget = nullptr;
-        const uint8_t* ctrl_mlp_gain = nullptr;
+        std::array<Controller, 4> controllers{};
     };
 
     const uint8_t* trunk_ptr(const std::string& name) const noexcept;
-    bool execute_physical_layer(int layer_id, int logical_slot, int pos, bool apply_loop_ctrl);
+    bool execute_physical_layer(int layer_id, int logical_slot, int pos, int& depth_count, int prior_depth_count);
 
     OsRuntime os_;
     StrataFile file_;
@@ -96,10 +112,18 @@ private:
     size_t trunk_slab_bytes_ = 0;
 
     std::vector<LayerWeights> layers_;
+    std::vector<cudaGraphExec_t> projection_graphs_;
+    bool use_q8_tensor_cores_ = false;
+    int8_t* d_q8_codes_ = nullptr;
+    float* d_q8_scales_ = nullptr;
     const uint8_t* d_embed_ = nullptr;
     const uint8_t* d_embed_norm_ = nullptr;
     const uint8_t* d_final_norm_ = nullptr;
+    const float* d_final_query_ = nullptr;
+    const float* d_cross_queries_ = nullptr;
+    const float* d_cross_kv_queries_ = nullptr;
     const uint8_t* d_unembed_ = nullptr;
+    QuantFormat embed_fmt_ = QuantFormat::Q8_ROW;
     QuantFormat unembed_fmt_ = QuantFormat::S6_K;
 
     // K8V8 KV Cache: 48 logical layer slots (isolated per loop pass!)
@@ -118,11 +142,18 @@ private:
     // Activation scratchpads
     float* d_h_ = nullptr;
     float* d_h_prev_pass_ = nullptr;
+    float* d_depth_ = nullptr;
+    float* d_prior_depth_ = nullptr;
+    float* d_prelude_ = nullptr;
+    float* d_messages_ = nullptr;
+    float* d_sub_input_ = nullptr;
+    float* d_dynamic_taps_ = nullptr;
     float* d_norm_ = nullptr;
+    float* d_quantized_input_ = nullptr;
     float* d_sconv_out_ = nullptr;
-    int8_t* d_xq_ = nullptr;
-    float* d_x_scale_ = nullptr;
     float* d_q_ = nullptr;
+    float* d_r_ = nullptr;
+    float* d_rel_logits_ = nullptr;
     float* d_k_ = nullptr;
     float* d_v_ = nullptr;
     float* d_gate_attn_ = nullptr;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "inkling2/strata_format.hpp"
+#include "inkling2/expert_scratch.hpp"
 
 #include <cuda_runtime.h>
 
@@ -25,13 +26,14 @@ struct TieredCacheStats {
     size_t ram_bytes = 0;
     uint64_t vram_hits = 0;
     uint64_t ram_dma_hits = 0;
-    uint64_t nvme_hits = 0;
+    uint64_t nvme_hits = 0;  // Original model reads (legacy counter name).
+    std::array<uint64_t, ExpertScratch::media_count> scratch_hits{};
     uint64_t dma_bytes_transferred = 0;
     uint64_t nvme_bytes_read = 0;
 };
 
 /// 3-Tier (VRAM -> Pinned Host RAM -> Direct NVMe) MoE Expert Cache for SC117 SQ-10 / SQ-15 / SQ-20.
-/// Uses priority_rank from .strata v1.1 Section 2 to keep the hottest experts resident in VRAM,
+/// Uses the v1.1 section 3 load order to keep the highest-priority experts resident in VRAM,
 /// warm experts in page-locked host RAM for overlapped PCIe DMA, and cold experts on Direct NVMe.
 class TieredExpertCache {
 public:
@@ -67,6 +69,7 @@ private:
         uint32_t bytes = 0;
     };
 
+    ExpertScratch scratch_;
     const StrataFile* file_ = nullptr;
     // Windows WDDM-safe multi-chunk VRAM slabs (512 MiB per chunk avoids single-block WDDM alloc failures)
     static constexpr size_t kVramChunkBytes = 512ULL * 1024ULL * 1024ULL;
@@ -74,8 +77,8 @@ private:
     std::vector<uint8_t*> vram_chunks_;
     std::vector<uint8_t*> ram_chunks_;
 
-    // Double-buffered staging for Top-8 cold misses (max expert blob <= 6 MiB even in SQ-20 BF16/SF4)
-    static constexpr size_t kMaxExpertBlobBytes = 6ULL * 1024ULL * 1024ULL;
+    // Double-buffered Top-8 staging is sized from the validated expert directory.
+    size_t stage_stride_ = 0;
     static constexpr int kMaxTopK = 8;
     uint8_t* d_stage_[2] = {nullptr, nullptr};
     uint8_t* h_stage_[2] = {nullptr, nullptr};

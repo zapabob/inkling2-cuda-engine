@@ -1,10 +1,11 @@
 #include "inkling2/strata_format.hpp"
 #include "inkling2/logging.hpp"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -26,8 +27,25 @@ using ZstdGetFrameContentSizeFn = unsigned long long (*)(const void*, size_t);
 using ZstdDecompressFn = size_t (*)(void*, size_t, const void*, size_t);
 using ZstdIsErrorFn = unsigned (*)(size_t);
 
+#ifdef _WIN32
+using ZstdModule = HMODULE;
+const char* const ZSTD_LIBRARY_NAMES[] = {
+    "libzstd.dll", "zstd.dll", "C:\\Program Files\\Git\\ucrt64\\bin\\libzstd.dll",
+    "C:\\Program Files\\Git\\mingw64\\bin\\libzstd.dll",
+};
+ZstdModule open_zstd(const char* path) { return LoadLibraryA(path); }
+void close_zstd(ZstdModule module) { FreeLibrary(module); }
+FARPROC zstd_symbol(ZstdModule module, const char* name) { return GetProcAddress(module, name); }
+#else
+using ZstdModule = void*;
+const char* const ZSTD_LIBRARY_NAMES[] = {"libzstd.so.1"};
+ZstdModule open_zstd(const char* path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+void close_zstd(ZstdModule module) { dlclose(module); }
+void* zstd_symbol(ZstdModule module, const char* name) { return dlsym(module, name); }
+#endif
+
 struct ZstdApi {
-    HMODULE mod = nullptr;
+    ZstdModule mod = nullptr;
     ZstdGetFrameContentSizeFn get_size = nullptr;
     ZstdDecompressFn decompress = nullptr;
     ZstdIsErrorFn is_error = nullptr;
@@ -39,21 +57,15 @@ struct ZstdApi {
 
     static ZstdApi load() {
         ZstdApi api{};
-        const char* candidates[] = {
-            "libzstd.dll",
-            "zstd.dll",
-            "C:\\Program Files\\Git\\ucrt64\\bin\\libzstd.dll",
-            "C:\\Program Files\\Git\\mingw64\\bin\\libzstd.dll",
-        };
-        for (const char* path : candidates) {
-            HMODULE h = LoadLibraryA(path);
+        for (const char* path : ZSTD_LIBRARY_NAMES) {
+            const auto h = open_zstd(path);
             if (h != nullptr) {
                 auto gs = reinterpret_cast<ZstdGetFrameContentSizeFn>(
-                    GetProcAddress(h, "ZSTD_getFrameContentSize"));
+                    zstd_symbol(h, "ZSTD_getFrameContentSize"));
                 auto dc = reinterpret_cast<ZstdDecompressFn>(
-                    GetProcAddress(h, "ZSTD_decompress"));
+                    zstd_symbol(h, "ZSTD_decompress"));
                 auto ie = reinterpret_cast<ZstdIsErrorFn>(
-                    GetProcAddress(h, "ZSTD_isError"));
+                    zstd_symbol(h, "ZSTD_isError"));
                 if (gs && dc && ie) {
                     api.mod = h;
                     api.get_size = gs;
@@ -62,10 +74,10 @@ struct ZstdApi {
                     IK_LOG_INFO("StrataFormat", "Loaded zstd runtime from ", path);
                     return api;
                 }
-                FreeLibrary(h);
+                close_zstd(h);
             }
         }
-        IK_LOG_ERROR("StrataFormat", "Failed to locate libzstd.dll for .strata manifest decoding");
+        IK_LOG_ERROR("StrataFormat", "Failed to load the zstd runtime for .strata manifest decoding");
         return api;
     }
 };
@@ -137,6 +149,8 @@ const char* quant_format_name(QuantFormat fmt) noexcept {
         case QuantFormat::SF4:    return "SF4";
         case QuantFormat::S3_K:   return "S3_K";
         case QuantFormat::S2_K:   return "S2_K";
+        case QuantFormat::MX8:    return "MX8";
+        case QuantFormat::S5_K:   return "S5_K";
         case QuantFormat::S4_K:   return "S4_K";
         case QuantFormat::S8_0:   return "S8_0";
         default:                  return "UNKNOWN";
@@ -151,6 +165,8 @@ QuantFormat parse_quant_format(const std::string& s) noexcept {
     if (s == "SF4")    return QuantFormat::SF4;
     if (s == "S3_K")   return QuantFormat::S3_K;
     if (s == "S2_K")   return QuantFormat::S2_K;
+    if (s == "S5_K") return QuantFormat::S5_K;
+    if (s == "MX8") return QuantFormat::MX8;
     if (s == "S4_K")   return QuantFormat::S4_K;
     if (s == "S8_0")   return QuantFormat::S8_0;
     return QuantFormat::Unknown;
@@ -160,6 +176,8 @@ QuantFormat expert_code_to_format(uint8_t code) noexcept {
     switch (code) {
         case 2:  return QuantFormat::S2_K;
         case 3:  return QuantFormat::S3_K;
+        case 16: return QuantFormat::MX8;
+        case 5:  return QuantFormat::S5_K;
         case 4:  return QuantFormat::S4_K;
         case 6:  return QuantFormat::S6_K;
         case 8:  return QuantFormat::S8_0;
@@ -180,30 +198,34 @@ bool StrataFile::open(const std::string& path, bool verify_manifest_sha256) {
         return false;
     }
 
-    if (std::memcmp(hdr.data(), "STRATA", 6) != 0) {
+    if (std::memcmp(hdr.data(), "STRATA\0\1", 8) != 0) {
         IK_LOG_ERROR("StrataFormat", "Invalid magic bytes in ", path);
         return false;
     }
 
     const uint16_t fmt_ver = read_le<uint16_t>(hdr.data() + 8);
     const uint16_t n_sec = read_le<uint16_t>(hdr.data() + 14);
-    manifest_offset_ = read_le<uint64_t>(hdr.data() + 16);
-    manifest_size_ = read_le<uint64_t>(hdr.data() + 24);
-    std::memcpy(manifest_sha256_.data(), hdr.data() + 32, 32);
 
-    if (n_sec < 4 || n_sec > 32) {
+    if (n_sec != 6) {
         IK_LOG_ERROR("StrataFormat", "Unexpected section count: ", n_sec);
         return false;
     }
 
     sections_.resize(n_sec);
     for (uint16_t i = 0; i < n_sec; ++i) {
-        const uint8_t* p = hdr.data() + 64 + static_cast<size_t>(i) * 64;
-        sections_[i].id = read_le<uint64_t>(p + 0);
-        sections_[i].flags = read_le<uint64_t>(p + 8);
-        sections_[i].offset = read_le<uint64_t>(p + 16);
-        sections_[i].size = read_le<uint64_t>(p + 24);
-        std::memcpy(sections_[i].sha256.data(), p + 32, 32);
+        const uint8_t* p = hdr.data() + 16 + static_cast<size_t>(i) * 64;
+        auto& section = sections_[i];
+        section.offset = read_le<uint64_t>(p);
+        section.size = read_le<uint64_t>(p + 8);
+        std::memcpy(section.sha256.data(), p + 16, 32);
+        section.id = read_le<uint32_t>(p + 48);
+        section.flags = read_le<uint32_t>(p + 52);
+        if (section.id != i || section.offset > reader_.file_size() ||
+            section.size > reader_.file_size() - section.offset ||
+            (section.size && section.offset % 4096 != 0)) {
+            IK_LOG_ERROR("StrataFormat", "Invalid section descriptor ", i);
+            return false;
+        }
     }
 
     IK_LOG_INFO("StrataFormat",
@@ -211,25 +233,21 @@ bool StrataFile::open(const std::string& path, bool verify_manifest_sha256) {
                 " GiB, fmt=", fmt_ver, ", sections=", n_sec, ")");
 
     // Read and decompress manifest
-    std::vector<uint8_t> comp_manifest(static_cast<size_t>(manifest_size_));
-    if (!reader_.read_exact(manifest_offset_, comp_manifest.data(), comp_manifest.size())) {
-        IK_LOG_ERROR("StrataFormat", "Failed to read compressed manifest at offset ", manifest_offset_);
+    const auto& manifest = sections_.front();
+    std::vector<uint8_t> comp_manifest(static_cast<size_t>(manifest.size));
+    if (!reader_.read_exact(manifest.offset, comp_manifest.data(), comp_manifest.size())) {
+        IK_LOG_ERROR("StrataFormat", "Failed to read compressed manifest at offset ", manifest.offset);
         return false;
     }
 
     if (verify_manifest_sha256) {
         uint8_t actual_sha[32]{};
-        if (OsRuntime::sha256_bytes(comp_manifest.data(), comp_manifest.size(), actual_sha)) {
-            if (std::memcmp(actual_sha, manifest_sha256_.data(), 32) == 0) {
-                IK_LOG_INFO("StrataFormat", "Manifest SHA-256 verified OK (",
-                            OsRuntime::bytes_to_hex(actual_sha, 8), "...)");
-            } else {
-                // Header SHA-256 may cover full header+manifest; log informational digest.
-                IK_LOG_DEBUG("StrataFormat", "Header digest=",
-                             OsRuntime::bytes_to_hex(manifest_sha256_.data(), 8),
-                             " manifest_sha=", OsRuntime::bytes_to_hex(actual_sha, 8));
-            }
+        if (!OsRuntime::sha256_bytes(comp_manifest.data(), comp_manifest.size(), actual_sha) ||
+            std::memcmp(actual_sha, manifest.sha256.data(), 32) != 0) {
+            IK_LOG_ERROR("StrataFormat", "Manifest SHA-256 verification failed");
+            return false;
         }
+        IK_LOG_INFO("StrataFormat", "Manifest SHA-256 verified OK (", OsRuntime::bytes_to_hex(actual_sha, 8), "...)");
     }
 
     std::string manifest_json;
@@ -240,31 +258,54 @@ bool StrataFile::open(const std::string& path, bool verify_manifest_sha256) {
         return false;
     }
 
-    // Parse Section 2 expert directory (32 bytes per entry * num_layers * num_experts)
+    // Each layer's directory is physically ordered independently of the router's expert IDs.
+    const auto& directory = sections_[3];
+    const bool has_load_order = (directory.flags & 1u) != 0;
+    if (config_.num_hidden_layers <= 0 || config_.n_routed_experts <= 0) return false;
     const size_t total_experts =
         static_cast<size_t>(config_.num_hidden_layers) * static_cast<size_t>(config_.n_routed_experts);
     const size_t idx_bytes = total_experts * 32ULL;
-    if (sections_[2].size < idx_bytes) {
-        IK_LOG_ERROR("StrataFormat", "Section 2 expert directory too small: ", sections_[2].size);
+    if (total_experts > 65536 || directory.size != idx_bytes + (has_load_order ? total_experts * 2 : 0)) {
+        IK_LOG_ERROR("StrataFormat", "Invalid expert directory length: ", directory.size);
         return false;
     }
-    std::vector<uint8_t> raw_idx(idx_bytes);
-    if (!reader_.read_exact(sections_[2].offset, raw_idx.data(), raw_idx.size())) {
-        IK_LOG_ERROR("StrataFormat", "Failed to read Section 2 expert directory");
+    std::vector<uint8_t> raw_idx(static_cast<size_t>(directory.size));
+    if (!reader_.read_exact(directory.offset, raw_idx.data(), raw_idx.size())) {
+        IK_LOG_ERROR("StrataFormat", "Failed to read expert directory");
         return false;
     }
 
-    expert_table_.resize(total_experts);
+    expert_table_.assign(total_experts, {});
+    const size_t per_layer = static_cast<size_t>(config_.n_routed_experts);
     size_t cnt_sf4 = 0, cnt_s3k = 0, cnt_s2k = 0, cnt_other = 0;
-    for (size_t i = 0; i < total_experts; ++i) {
-        const uint8_t* e = raw_idx.data() + i * 32;
-        ExpertIndexEntry& dst = expert_table_[i];
-        dst.priority_rank = read_le<uint16_t>(e + 0);
+    for (size_t rank = 0; rank < total_experts; ++rank) {
+        const size_t slot = has_load_order ? read_le<uint16_t>(raw_idx.data() + idx_bytes + rank * 2) : rank;
+        if (slot >= total_experts) {
+            IK_LOG_ERROR("StrataFormat", "Invalid load-order slot ", slot);
+            return false;
+        }
+        const uint8_t* e = raw_idx.data() + slot * 32;
+        const size_t id = read_le<uint16_t>(e);
+        if (id >= per_layer) {
+            IK_LOG_ERROR("StrataFormat", "Invalid routed expert ID ", id, " in directory slot ", slot);
+            return false;
+        }
+        ExpertIndexEntry& dst = expert_table_[slot / per_layer * per_layer + id];
+        if (dst.total_bytes != 0) {
+            IK_LOG_ERROR("StrataFormat", "Duplicate expert in directory or load order at slot ", slot);
+            return false;
+        }
+        dst.priority_rank = static_cast<uint16_t>(rank);
         dst.gu_format = expert_code_to_format(e[2]);
         dst.d_format = expert_code_to_format(e[3]);
         dst.offset_in_sec3 = read_le<uint64_t>(e + 8);
         dst.total_bytes = read_le<uint32_t>(e + 16);
         dst.gu_bytes = read_le<uint32_t>(e + 20);
+        if (dst.gu_bytes == 0 || dst.gu_bytes >= dst.total_bytes ||
+            dst.offset_in_sec3 > sec3_size() || dst.total_bytes > sec3_size() - dst.offset_in_sec3) {
+            IK_LOG_ERROR("StrataFormat", "Invalid expert body at directory slot ", slot);
+            return false;
+        }
         if (dst.gu_format == QuantFormat::SF4) ++cnt_sf4;
         else if (dst.gu_format == QuantFormat::S3_K) ++cnt_s3k;
         else if (dst.gu_format == QuantFormat::S2_K) ++cnt_s2k;
@@ -324,6 +365,7 @@ bool StrataFile::parse_manifest_json(const std::string& j) {
     extract_json_int(j, "rel_extent", config_.rel_extent, base);
     extract_json_int(j, "sliding_window_size", config_.sliding_window_size, base);
     extract_json_int(j, "sconv_kernel_size", config_.sconv_kernel_size, base);
+    extract_json_int(j, "n_layers_per_attn_res_block", config_.n_layers_per_attn_res_block, base);
     extract_json_int(j, "n_routed_experts", config_.n_routed_experts, base);
     extract_json_int(j, "num_experts_per_tok", config_.num_experts_per_tok, base);
     extract_json_int(j, "intermediate_size", config_.intermediate_size, base);
@@ -331,6 +373,7 @@ bool StrataFile::parse_manifest_json(const std::string& j) {
     double tmp = 0.0;
     if (extract_json_number(j, "rms_norm_eps", tmp, base)) config_.rms_norm_eps = static_cast<float>(tmp);
     if (extract_json_number(j, "qk_l2_clip_threshold", tmp, base)) config_.qk_l2_clip_threshold = static_cast<float>(tmp);
+    if (extract_json_number(j, "rel_l2_clip_threshold", tmp, base)) config_.rel_l2_clip_threshold = static_cast<float>(tmp);
     if (extract_json_number(j, "final_logit_softcapping", tmp, base)) config_.final_logit_softcapping = static_cast<float>(tmp);
     if (extract_json_number(j, "mlp_gate_softcap", tmp, base)) config_.mlp_gate_softcap = static_cast<float>(tmp);
     if (extract_json_number(j, "mlp_up_softcap", tmp, base)) config_.mlp_up_softcap = static_cast<float>(tmp);

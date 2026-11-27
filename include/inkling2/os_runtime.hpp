@@ -73,7 +73,7 @@ public:
 
     bool open(const std::string& path);
     void close() noexcept;
-    bool is_open() const noexcept { return handle_ != nullptr; }
+    bool is_open() const noexcept;
     uint64_t file_size() const noexcept { return file_size_; }
 
     /// Synchronous 4096-aligned direct read into a 4096-aligned (pinned) buffer.
@@ -91,7 +91,12 @@ public:
     bool read_batch_async(const std::vector<ReadReq>& reqs) const;
 
 private:
+#ifdef _WIN32
     void* handle_ = nullptr;
+#else
+    int direct_fd_ = -1;
+    int buffered_fd_ = -1;
+#endif
     uint64_t file_size_ = 0;
 };
 

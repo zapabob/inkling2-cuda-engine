@@ -106,7 +106,7 @@ HardwareProfile OsRuntime::probe_hardware() const {
     ms.dwLength = sizeof(ms);
     if (GlobalMemoryStatusEx(&ms)) {
         hp.ram_total_bytes = static_cast<size_t>(ms.ullTotalPhys);
-        hp.ram_avail_bytes = static_cast<size_t>(ms.ullAvailPhys);
+        hp.ram_avail_bytes = static_cast<size_t>(std::min(ms.ullAvailPhys, ms.ullAvailPageFile));
     }
 
     cudaDriverGetVersion(&hp.cuda_driver_version);
@@ -133,7 +133,12 @@ size_t OsRuntime::recommended_vram_budget_bytes(size_t reserve_mib) const {
     // Never exceed 92% of total VRAM under WDDM to avoid catastrophic PCIe shared-memory paging.
     const size_t wddm_cap = static_cast<size_t>(static_cast<double>(total_b) * 0.92);
     const size_t safe_free = (free_b > reserve_b) ? (free_b - reserve_b) : 0;
-    return std::min(safe_free, wddm_cap);
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory)) return 0;
+    // WDDM consumes system commit for device allocations. Leave room for pinned RAM and the host.
+    const auto commit_budget = static_cast<size_t>(memory.ullAvailPageFile / 2);
+    return std::min({safe_free, wddm_cap, commit_budget});
 }
 
 void* OsRuntime::alloc_pinned_aligned(size_t bytes) {
@@ -198,6 +203,10 @@ std::string OsRuntime::bytes_to_hex(const uint8_t* data, size_t len) {
 
 DirectNvmeReader::~DirectNvmeReader() {
     close();
+}
+
+bool DirectNvmeReader::is_open() const noexcept {
+    return handle_ != nullptr;
 }
 
 bool DirectNvmeReader::open(const std::string& path) {
@@ -318,6 +327,7 @@ bool DirectNvmeReader::read_batch_async(const std::vector<ReadReq>& reqs) const 
     const size_t n = reqs.size();
     std::vector<OVERLAPPED> ovs(n);
     std::vector<HANDLE> events(n, nullptr);
+    size_t submitted = 0;
     bool ok = true;
 
     for (size_t i = 0; i < n; ++i) {
@@ -345,15 +355,15 @@ bool DirectNvmeReader::read_batch_async(const std::vector<ReadReq>& reqs) const 
                 break;
             }
         }
+        ++submitted;
     }
 
-    if (ok) {
-        for (size_t i = 0; i < n; ++i) {
-            DWORD transferred = 0;
-            if (!GetOverlappedResult(static_cast<HANDLE>(handle_), &ovs[i], &transferred, TRUE) ||
-                transferred != reqs[i].bytes_aligned) {
-                ok = false;
-            }
+    // A later submission may fail while Windows still owns earlier buffers and events.
+    for (size_t i = 0; i < submitted; ++i) {
+        DWORD transferred = 0;
+        if (!GetOverlappedResult(static_cast<HANDLE>(handle_), &ovs[i], &transferred, TRUE) ||
+            transferred != reqs[i].bytes_aligned) {
+            ok = false;
         }
     }
 

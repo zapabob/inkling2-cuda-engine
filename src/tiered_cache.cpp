@@ -11,6 +11,7 @@ TieredExpertCache::~TieredExpertCache() {
 }
 
 void TieredExpertCache::shutdown() noexcept {
+    if (dma_stream_ != nullptr) cudaStreamSynchronize(dma_stream_);
     if (dma_done_ev_ != nullptr) {
         cudaEventDestroy(dma_done_ev_);
         dma_done_ev_ = nullptr;
@@ -41,6 +42,7 @@ void TieredExpertCache::shutdown() noexcept {
         }
     }
     ram_chunks_.clear();
+    scratch_.clear();
     slots_.clear();
 }
 
@@ -57,7 +59,12 @@ bool TieredExpertCache::initialize(const StrataFile& file,
     stats_.total_experts = n_exp;
 
     // Reserve double-buffered staging in VRAM & Pinned RAM for cold misses (SQ-15 / SQ-20).
-    const size_t stage_bytes = kMaxTopK * kMaxExpertBlobBytes;  // 48 MiB per buffer
+    if (table.empty()) return false;
+    stage_stride_ = std::max_element(table.begin(), table.end(), [](const auto& a, const auto& b) {
+        return a.total_bytes < b.total_bytes;
+    })->total_bytes;
+    if (!stage_stride_ || stage_stride_ > 8 * 1024 * 1024 || stage_stride_ % 4096 != 0) return false;
+    const size_t stage_bytes = kMaxTopK * stage_stride_;
     for (int i = 0; i < 2; ++i) {
         if (cudaMalloc(&d_stage_[i], stage_bytes) != cudaSuccess) {
             IK_LOG_ERROR("TieredCache", "Failed to allocate VRAM staging buffer ", i);
@@ -83,30 +90,10 @@ bool TieredExpertCache::initialize(const StrataFile& file,
     const size_t effective_vram = (vram_budget_bytes > 2 * stage_bytes) ? (vram_budget_bytes - 2 * stage_bytes) : 0;
     const size_t effective_ram = (ram_budget_bytes > 2 * stage_bytes) ? (ram_budget_bytes - 2 * stage_bytes) : 0;
 
-    // Pre-allocate WDDM-safe 512 MiB VRAM chunks (stops gracefully at WDDM limit and clears sticky error).
     const size_t max_vram_chunks = effective_vram / kVramChunkBytes;
-    for (size_t c = 0; c < max_vram_chunks; ++c) {
-        uint8_t* ptr = nullptr;
-        if (cudaMalloc(&ptr, kVramChunkBytes) != cudaSuccess) {
-            (void)cudaGetLastError();  // Clear expected WDDM cap error
-            IK_LOG_WARN("TieredCache", "WDDM VRAM chunk cap reached at ", vram_chunks_.size(),
-                        " chunks (", (vram_chunks_.size() * kVramChunkBytes) / (1024 * 1024), " MiB)");
-            break;
-        }
-        vram_chunks_.push_back(ptr);
-    }
-
-    // Pre-allocate OS-safe 256 MiB Pinned RAM chunks
     const size_t max_ram_chunks = effective_ram / kRamChunkBytes;
-    for (size_t c = 0; c < max_ram_chunks; ++c) {
-        uint8_t* ptr = static_cast<uint8_t*>(OsRuntime::alloc_pinned_aligned(kRamChunkBytes));
-        if (ptr == nullptr) {
-            (void)cudaGetLastError();
-            break;
-        }
-        ram_chunks_.push_back(ptr);
-    }
-    (void)cudaGetLastError();
+    bool vram_capped = false;
+    bool ram_capped = false;
 
     // Sort experts by Hessian/activation priority_rank ascending (lower rank = hotter expert).
     std::vector<size_t> order(n_exp);
@@ -122,9 +109,24 @@ bool TieredExpertCache::initialize(const StrataFile& file,
 
     for (size_t idx : order) {
         const uint32_t sz = table[idx].total_bytes;
+        if (sz == 0 || sz > stage_stride_ || sz % 4096 != 0 || table[idx].offset_in_sec3 % 4096 != 0) {
+            IK_LOG_ERROR("TieredCache", "Invalid expert block geometry: ", idx);
+            shutdown();
+            return false;
+        }
         if (cur_vchunk < vram_chunks_.size() && cur_voff + sz > kVramChunkBytes) {
             ++cur_vchunk;
             cur_voff = 0;
+        }
+        if (cur_vchunk == vram_chunks_.size() && cur_vchunk < max_vram_chunks && !vram_capped) {
+            uint8_t* ptr = nullptr;
+            if (cudaMalloc(&ptr, kVramChunkBytes) == cudaSuccess) {
+                vram_chunks_.push_back(ptr);
+            } else {
+                (void)cudaGetLastError();
+                vram_capped = true;
+                IK_LOG_WARN("TieredCache", "VRAM chunk allocation stopped at ", cur_vchunk, " chunks");
+            }
         }
         if (cur_vchunk < vram_chunks_.size() && cur_voff + sz <= kVramChunkBytes) {
             slots_[idx] = {ExpertTier::Vram, static_cast<uint32_t>(cur_vchunk), cur_voff, sz};
@@ -138,6 +140,15 @@ bool TieredExpertCache::initialize(const StrataFile& file,
             ++cur_rchunk;
             cur_roff = 0;
         }
+        if (cur_rchunk == ram_chunks_.size() && cur_rchunk < max_ram_chunks && !ram_capped) {
+            auto* ptr = static_cast<uint8_t*>(OsRuntime::alloc_pinned_aligned(kRamChunkBytes));
+            if (ptr) {
+                ram_chunks_.push_back(ptr);
+            } else {
+                (void)cudaGetLastError();
+                ram_capped = true;
+            }
+        }
         if (cur_rchunk < ram_chunks_.size() && cur_roff + sz <= kRamChunkBytes) {
             slots_[idx] = {ExpertTier::PinnedRam, static_cast<uint32_t>(cur_rchunk), cur_roff, sz};
             cur_roff += sz;
@@ -150,18 +161,26 @@ bool TieredExpertCache::initialize(const StrataFile& file,
         ++stats_.nvme_experts;
     }
 
+    if (stats_.nvme_experts) scratch_.open(ExpertScratch::configured_roots(), n_exp, 256ULL * 1024 * 1024);
     stats_.vram_bytes = vram_used;
     stats_.ram_bytes = ram_used;
 
     IK_LOG_INFO("TieredCache",
                 "Placement plan for ", file.config().build_tier,
                 ": VRAM=", stats_.vram_experts, " experts (", (vram_used / (1024.0 * 1024.0 * 1024.0)),
-                " GiB across ", vram_chunks_.size(), " WDDM chunks), "
+                " GiB across ", vram_chunks_.size(), " chunks), "
                 "PinnedRAM=", stats_.ram_experts, " experts (", (ram_used / (1024.0 * 1024.0 * 1024.0)),
                 " GiB across ", ram_chunks_.size(), " chunks), "
                 "DirectNVMe=", stats_.nvme_experts, " experts");
 
     const uint64_t sec3_base = file.sec3_file_offset();
+
+    // Placement follows model priority. Preload the selected bodies in physical file order.
+    const auto by_file_offset = [&](size_t left, size_t right) {
+        return table[left].offset_in_sec3 < table[right].offset_in_sec3;
+    };
+    std::sort(vram_list.begin(), vram_list.end(), by_file_offset);
+    std::sort(ram_list.begin(), ram_list.end(), by_file_offset);
 
     // Populate Tier 0 (VRAM) using Direct NVMe -> Pinned Staging -> Async PCIe DMA pipeline
     if (!vram_list.empty()) {
@@ -169,6 +188,12 @@ bool TieredExpertCache::initialize(const StrataFile& file,
         constexpr size_t kBatch = 8;
         int buf = 0;
         for (size_t i = 0; i < vram_list.size(); i += kBatch) {
+            // A host buffer can be overwritten only after its previous DMA has completed.
+            if (i >= 2 * kBatch && cudaStreamSynchronize(dma_stream_) != cudaSuccess) {
+                IK_LOG_ERROR("TieredCache", "CUDA expert upload did not complete");
+                shutdown();
+                return false;
+            }
             const size_t count = std::min(kBatch, vram_list.size() - i);
             std::vector<DirectNvmeReader::ReadReq> reqs;
             reqs.reserve(count);
@@ -177,7 +202,7 @@ bool TieredExpertCache::initialize(const StrataFile& file,
                 const auto& e = table[idx];
                 reqs.push_back({
                     sec3_base + e.offset_in_sec3,
-                    h_stage_[buf] + j * kMaxExpertBlobBytes,
+                    h_stage_[buf] + j * stage_stride_,
                     e.total_bytes,
                 });
             }
@@ -189,18 +214,21 @@ bool TieredExpertCache::initialize(const StrataFile& file,
             for (size_t j = 0; j < count; ++j) {
                 const size_t idx = vram_list[i + j];
                 const auto& sl = slots_[idx];
-                cudaMemcpyAsync(vram_chunks_[sl.chunk_idx] + sl.slab_offset,
-                                h_stage_[buf] + j * kMaxExpertBlobBytes,
-                                sl.bytes,
-                                cudaMemcpyHostToDevice,
-                                dma_stream_);
+                if (cudaMemcpyAsync(vram_chunks_[sl.chunk_idx] + sl.slab_offset,
+                    h_stage_[buf] + j * stage_stride_, sl.bytes,
+                    cudaMemcpyHostToDevice, dma_stream_) != cudaSuccess) {
+                    IK_LOG_ERROR("TieredCache", "CUDA rejected expert upload: ", idx);
+                    shutdown();
+                    return false;
+                }
             }
             buf ^= 1;
-            if ((i + count) == vram_list.size() || ((i / kBatch) % 64) == 63) {
-                cudaStreamSynchronize(dma_stream_);
-            }
         }
-        cudaStreamSynchronize(dma_stream_);
+        if (cudaStreamSynchronize(dma_stream_) != cudaSuccess) {
+            IK_LOG_ERROR("TieredCache", "Final CUDA expert upload did not complete");
+            shutdown();
+            return false;
+        }
     }
 
     // Populate Tier 1 (Pinned RAM) directly from NVMe with zero extra copy
@@ -260,15 +288,25 @@ bool TieredExpertCache::acquire_experts(int layer,
             out_dev_ptrs[i] = vram_chunks_[sl.chunk_idx] + sl.slab_offset;
             ++stats_.vram_hits;
         } else if (sl.tier == ExpertTier::PinnedRam) {
-            uint8_t* dst = d_stage_[buf] + static_cast<size_t>(i) * kMaxExpertBlobBytes;
-            cudaMemcpyAsync(dst, ram_chunks_[sl.chunk_idx] + sl.slab_offset, sl.bytes,
-                            cudaMemcpyHostToDevice, dma_stream_);
+            uint8_t* dst = d_stage_[buf] + static_cast<size_t>(i) * stage_stride_;
+            if (cudaMemcpyAsync(dst, ram_chunks_[sl.chunk_idx] + sl.slab_offset, sl.bytes,
+                cudaMemcpyHostToDevice, dma_stream_) != cudaSuccess) return false;
             out_dev_ptrs[i] = dst;
             ++stats_.ram_dma_hits;
             stats_.dma_bytes_transferred += sl.bytes;
             need_dma_sync = true;
         } else {
-            uint8_t* h_dst = h_stage_[buf] + static_cast<size_t>(i) * kMaxExpertBlobBytes;
+            uint8_t* h_dst = h_stage_[buf] + static_cast<size_t>(i) * stage_stride_;
+            const int medium = scratch_.read(idx, h_dst, sl.bytes);
+            if (medium >= 0) {
+                auto* dst = d_stage_[buf] + static_cast<size_t>(i) * stage_stride_;
+                if (cudaMemcpyAsync(dst, h_dst, sl.bytes, cudaMemcpyHostToDevice, dma_stream_) != cudaSuccess) return false;
+                out_dev_ptrs[i] = dst;
+                ++stats_.scratch_hits[static_cast<size_t>(medium)];
+                stats_.dma_bytes_transferred += sl.bytes;
+                need_dma_sync = true;
+                continue;
+            }
             nvme_reqs.push_back({sec3_base + table[idx].offset_in_sec3, h_dst, sl.bytes});
             nvme_slots.push_back(i);
             ++stats_.nvme_hits;
@@ -282,9 +320,11 @@ bool TieredExpertCache::acquire_experts(int layer,
         }
         for (size_t j = 0; j < nvme_slots.size(); ++j) {
             const int slot = nvme_slots[j];
-            uint8_t* d_dst = d_stage_[buf] + static_cast<size_t>(slot) * kMaxExpertBlobBytes;
-            cudaMemcpyAsync(d_dst, nvme_reqs[j].dst_aligned, nvme_reqs[j].bytes_aligned,
-                            cudaMemcpyHostToDevice, dma_stream_);
+            const size_t idx = static_cast<size_t>(layer) * n_exp_layer + expert_ids[slot];
+            scratch_.remember(idx, nvme_reqs[j].dst_aligned, nvme_reqs[j].bytes_aligned);
+            uint8_t* d_dst = d_stage_[buf] + static_cast<size_t>(slot) * stage_stride_;
+            if (cudaMemcpyAsync(d_dst, nvme_reqs[j].dst_aligned, nvme_reqs[j].bytes_aligned,
+                cudaMemcpyHostToDevice, dma_stream_) != cudaSuccess) return false;
             out_dev_ptrs[slot] = d_dst;
             stats_.dma_bytes_transferred += nvme_reqs[j].bytes_aligned;
         }
@@ -292,8 +332,8 @@ bool TieredExpertCache::acquire_experts(int layer,
     }
 
     if (need_dma_sync) {
-        cudaEventRecord(dma_done_ev_, dma_stream_);
-        cudaStreamWaitEvent(compute_stream, dma_done_ev_, 0);
+        return cudaEventRecord(dma_done_ev_, dma_stream_) == cudaSuccess &&
+               cudaStreamWaitEvent(compute_stream, dma_done_ev_, 0) == cudaSuccess;
     }
     return true;
 }

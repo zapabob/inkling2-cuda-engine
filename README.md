@@ -1,109 +1,37 @@
-# Inkling2 CUDA Engine (`inkling2-cuda-engine`)
+# Inkling2 CUDA Engine
 
-> **A specialised, from-scratch C++20 and CUDA 13.5 (`sm_120a`) inference engine engineered expressly for SC117 Inkling-2-Mini (`.strata` v1.1) on NVIDIA Blackwell Tensor Cores.**
+Inkling2 is a native C++20 and CUDA 13.5 runtime for SC117 Inkling-2-Mini `.strata` v1.1 models on Blackwell `sm_120a`. The decoder uses Q8 row projections, S_K and NVFP4 experts, a K8V8 cache, and the model’s short convolution, depth mixing and cross-pass controllers. The model execution follows the [Strata Inkling2 implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
 
----
+Expert weights can reside in VRAM, page-locked host memory or a direct-I/O file. Windows uses overlapped file reads. Linux uses `O_DIRECT` and `io_uring` where supported, with checked buffered reads available for USB filesystems.
 
-## Overview
+## Build and test
 
-`inkling2-cuda-engine` is a standalone native runtime written in modern C++20 and Blackwell-targeted CUDA 13.5 PTX. Rather than wrapping a general-purpose framework, it is tailored directly to the **SC117 Inkling-2-Mini** looped Mixture-of-Experts (`inkling2_loop`) architecture and the `.strata` v1.1 container format (`SQ-10`, `SQ-15`, and `SQ-20` builds).
+Use CUDA Toolkit 13.5, an `sm_120a` GPU and driver, CMake 3.28 or newer, Ninja and a C++20 compiler. On Windows, run from the x64 Visual Studio Developer PowerShell. Start a release qualification in a fresh build directory. Linux also needs the OpenSSL 3 and liburing development packages. Both platforms load the Zstandard runtime when opening a `.strata` model.
 
-Every layer of the stack—from 64-byte header verification and Zstandard manifest deserialisation through to three-tier expert caching and inline `mma.sync` Tensor Core instructions—has been designed for deterministic behaviour, zero compiler warnings, and predictable hardware utilisation.
-
----
-
-## Architectural Highlights
-
-### 1. Native CUDA 13.5 Blackwell (`sm_120a`) Tensor Core Kernels
-- **BF16 MMA**: `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
-- **INT8 MMA**: `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`
-- **NVFP4 Block-Scaled MMA**: `mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X.f32.e2m1.e2m1.f32.ue4m3`
-- **Decode GEMV Suite**: `__dp4a` `Q8_ROW`, `SF4`/`NVFP4` (E2M1 + UE4M3 block-16 scales), `S2_K` / `S3_K` / `S6_K` low-bit superblock kernels, and `F32` projections.
-
-### 2. SC117 `inkling2_loop` Model Primitives
-- **48 Logical Layers**: 6 Prelude layers (`0..5`), 12 Loop Core layers (`6..17`) executed across 3 recurrent passes via a Rank-64 Loop Controller, and 6 Coda layers (`18..23`).
-- **Attention & Memory Efficiency**: Grouped-Query Attention (GQA) with `K8V8` quantised KV cache, learned attention sinks, Q/K L2 norm clipping, `SConv4` short causal convolution, and soft-capped SwiGLU.
-- **MoE Routing**: Deterministic Top-8 routing across 128 experts (`H=2304`, `FF=1152`, `V=201024`).
-
-### 3. Three-Tier Expert Cache & OS-Level Optimisations
-- **Tier 0 (VRAM Slabs)**: 512 MiB multi-chunk allocations designed to avoid WDDM single-allocation fragmentation on Windows whilst maximising GPU residency.
-- **Tier 1 (Pinned Host RAM)**: 256 MiB page-locked slabs supporting asynchronous `cudaMemcpyAsync` DMA transfers.
-- **Tier 2 (Direct NVMe)**: Unbuffered storage fallback for cold experts exceeding RAM capacity.
-- **Structured Logging**: Thread-safe, timestamped diagnostics via `IK_LOG_*` (no ad-hoc `stdout` output in operational paths).
-
----
-
-## Verified Benchmarks (RTX 5060 Ti 16 GB · CUDA 13.5 `sm_120a`)
-
-All Tensor Core unit tests (`inkling2-tests.exe`) pass with **`max_abs_err = 0`** across BF16, INT8, and NVFP4 reference checks.
-
-| Kernel / Operation | Instruction / Mode | Measured Throughput |
-| :--- | :--- | ---: |
-| **BF16 Tensor Core GEMM** | `mma.sync m16n8k16` (`1024×2304×2304`) | ~8.56 TFLOPS |
-| **INT8 Tensor Core GEMM** | `mma.sync m16n8k32` (`1024×2304×2304`) | ~16.90 TOPS |
-| **NVFP4 Tensor Core GEMM** | `mma.sync m16n8k64.block_scale.4X` (`1024×2304×2304`) | ~29.99 TFLOPS |
-| **48-Layer Looped MoE Bench** | SC117 `SQ-10` (VRAM + PinnedRAM + DirectNVMe) | Verified End-to-End |
-
----
-
-## Building from Source
-
-### Prerequisites
-- **GPU**: NVIDIA Blackwell architecture (`sm_120a`, e.g. GeForce RTX 50-series)
-- **Toolkit**: NVIDIA CUDA Toolkit 13.5 (`nvcc`)
-- **Compiler**: Visual Studio 2022 (`cl.exe` with C++20) on Windows, or GCC/Clang with C++20 on Linux
-- **Compression**: `libzstd` (resolved dynamically at runtime for `.strata` v1.1 footer manifests)
-
-### Windows Build (MSVC 2022 + CUDA 13.5)
-```powershell
-.\build.bat
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DINKLING2_RELEASE_MODEL=/path/to/model.strata
+cmake --build build --parallel 2
+ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-### CMake Build
-```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
+Use the original SQ-10 model and its sibling `tokenizer.json` for the release suite. With the model supplied, CTest checks CUDA kernels, all 3,072 routed expert records, and greedy generation against the Strata reference. On a Windows RTX 5060 Ti, the arithmetic fixture returned the digit `4` and stopped within the eight-token limit. The [Inkling2-OS project](https://github.com/zapabob/inkling2-os) runs both repositories’ tests before packaging the paired release.
+
+## SC117 expert storage
+
+SQ-15 uses SF4 and S3/S4/S5_K experts. SQ-20 uses SF4 and MX8 experts and BF16 embedding and output weights. The native loader sizes its staging buffers from the model directory. Configure `INKLING2_EXPERT_NVME_DIR`, `INKLING2_EXPERT_SATA_DIR` and `INKLING2_EXPERT_USB_DIR` with existing writable directories to cache cold reads. Each cache holds at most 256 MiB per engine process and leaves 2 GiB free. Session files are removed when their handles close. `INKLING2_EXPERT_VRAM_MIB` and `INKLING2_EXPERT_RAM_MIB` can cap the resident allocations.
+
+CUDA 13.5 attention projection graphs and the grouped Q8_ROW INT8 Tensor Core kernel are available with `INKLING2_CUDA_GRAPHS=1` and `INKLING2_Q8_TENSOR_CORES=1`. The Tensor Core path changes the floating-point reduction order. Both options default off. `bench-replay` accepts a comma-separated list of input token IDs for comparisons on a fixed sequence.
+
+## Commands
+
+```sh
+inkling2-engine inspect /path/to/model.strata
+inkling2-engine bench /path/to/model.strata 16
+inkling2-engine bench-tc
 ```
 
----
-
-## Usage
-
-```powershell
-# Verify BF16 / INT8 / NVFP4 Blackwell Tensor Core correctness
-.\bin\inkling2-tests.exe
-
-# Run live CUDA 13.5 sm_120a Tensor Core micro-benchmarks
-.\bin\inkling2-engine.exe bench-tc
-
-# Inspect a .strata v1.1 header, manifest, and architecture metadata
-.\bin\inkling2-engine.exe inspect path\to\Inkling-2-Mini-SQ-10.strata
-
-# Benchmark 48 logical layers with the three-tier expert cache
-.\bin\inkling2-engine.exe bench path\to\Inkling-2-Mini-SQ-10.strata 16
-
-# Run persistent VRAM-resident daemon mode
-.\bin\inkling2-engine.exe daemon path\to\Inkling-2-Mini-SQ-10.strata
-```
-
----
-
-## Repository Layout
-
-```text
-include/inkling2/   Public C++20 & CUDA headers (kernels, cache, .strata parser, tokeniser)
-src/                Engine implementation, CUDA 13.5 sm_120a kernels, CLI entrypoint
-tests/              Deterministic Tensor Core and runtime verification suite
-CMakeLists.txt      Cross-platform CMake configuration
-build.bat           Reproducible Windows MSVC 2022 + CUDA 13.5 build script
-```
-
----
-
-## Companion Operating System
-
-For the full WDDM-free Linux AI-Native Appliance OS, Strata-aligned CLI, macOS-inspired Web Console, 45 MiB compressed memory subsystem, and online Dynamic LoRA integration, kindly refer to **[`inkling2-os`](https://github.com/zapabob/inkling2-os)**.
+For applications, `generate-token-ids` accepts a tab-separated line containing the token limit, comma-separated stop IDs and comma-separated prompt IDs. It returns the finish reason and generated IDs. Inkling2-OS uses the model’s own template and matching tokenizer on both sides of that protocol. The current adapter uses a 4,096-token context. Long-context and physical Linux inference require their own validation.
 
 ## Licence
 
-Distributed under the MIT Licence.
+MIT. Refer to the individual model and NVIDIA distribution terms for weights and driver components.
