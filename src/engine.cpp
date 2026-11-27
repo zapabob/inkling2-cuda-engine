@@ -639,6 +639,19 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
     return true;
 }
 
+bool Inkling2Engine::reset_sequence() {
+    // Attention only reads KV entries through the current position. The causal
+    // convolutions also read the preceding three activations at position zero.
+    const auto& cfg = file_.config();
+    const size_t slots = static_cast<size_t>(n_logical_layers_) * 3 * sizeof(float);
+    const size_t hidden = slots * cfg.hidden_size;
+    const size_t kv = slots * cfg.num_key_value_heads * cfg.head_dim;
+    return cudaMemsetAsync(d_sconv_attn_, 0, hidden, compute_stream_) == cudaSuccess &&
+           cudaMemsetAsync(d_sconv_mlp_, 0, hidden, compute_stream_) == cudaSuccess &&
+           cudaMemsetAsync(d_sconv_k_, 0, kv, compute_stream_) == cudaSuccess &&
+           cudaMemsetAsync(d_sconv_v_, 0, kv, compute_stream_) == cudaSuccess;
+}
+
 bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
     const auto& cfg = file_.config();
     const int D = cfg.hidden_size;

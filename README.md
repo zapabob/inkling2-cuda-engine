@@ -16,6 +16,17 @@ ctest --test-dir build --output-on-failure --no-tests=error
 
 Use the original SQ-10 model and its sibling `tokenizer.json` for the release suite. With the model supplied, CTest checks CUDA kernels, all 3,072 routed expert records, and greedy generation against the Strata reference. On a Windows RTX 5060 Ti, the arithmetic fixture returned the digit `4` and stopped within the eight-token limit. The [Inkling2-OS project](https://github.com/zapabob/inkling2-os) runs both repositories’ tests before packaging the paired release.
 
+### Windows release workflow
+
+From the [Inkling2-OS checkout](https://github.com/zapabob/inkling2-os), run
+`scripts/qualify-native-pair.ps1 -WindowsOnly` against this engine checkout and all three
+SC117 model files. Each model must return the reference token and stop, both in a fresh
+process and after an intervening request to a resident worker. After the engine and OS suites
+pass, commit and push both tested trees. Use the OS promotion script with `-Stage Install`
+to install the tested binaries over the local pair and retain the previous copies.
+After verifying chat on the installed port, run `-Stage Publish` with a fresh Windows tag
+to publish the matching engine and console archives. The model weights are supplied locally.
+
 ## SC117 expert storage
 
 SQ-15 uses SF4 and S3/S4/S5_K experts. SQ-20 uses SF4 and MX8 experts and BF16 embedding and output weights. The native loader sizes its staging buffers from the model directory. Configure `INKLING2_EXPERT_NVME_DIR`, `INKLING2_EXPERT_SATA_DIR` and `INKLING2_EXPERT_USB_DIR` with existing writable directories to cache cold reads. Each cache holds at most 256 MiB per engine process and leaves 2 GiB free. Session files are removed when their handles close. `INKLING2_EXPERT_VRAM_MIB` and `INKLING2_EXPERT_RAM_MIB` can cap the resident allocations.
@@ -23,6 +34,11 @@ SQ-15 uses SF4 and S3/S4/S5_K experts. SQ-20 uses SF4 and MX8 experts and BF16 e
 CUDA 13.5 attention projection graphs and the grouped Q8_ROW INT8 Tensor Core kernel are available with `INKLING2_CUDA_GRAPHS=1` and `INKLING2_Q8_TENSOR_CORES=1`. The Tensor Core path changes the floating-point reduction order. Both options default off. `bench-replay` accepts a comma-separated list of input token IDs for comparisons on a fixed sequence.
 
 ## Commands
+
+`serve-token-ids <model.strata>` serves repeated requests on private stdin/stdout pipes.
+Send `warmup` on a line to load the model and receive `ready`. Each subsequent line uses
+the same token protocol as `generate-token-ids`. The worker resets causal convolution
+history and restarts positions at zero for every request. Closing stdin releases the model.
 
 ```sh
 inkling2-engine inspect /path/to/model.strata

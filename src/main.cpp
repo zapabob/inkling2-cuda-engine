@@ -22,6 +22,7 @@ void log_usage() {
     IK_LOG_INFO("CLI", "  bench <path.strata> [tokens=16]            Load SC117 model with 3-Tier Cache and benchmark 48-layer looped decode");
     IK_LOG_INFO("CLI", "  generate <path.strata> <prompt> [max=16]   Run BPE tokenized 48-layer native generation (writes text to stdout)");
     IK_LOG_INFO("CLI", "  generate-token-ids <path.strata>           Generate from token IDs received on stdin");
+    IK_LOG_INFO("CLI", "  serve-token-ids <path.strata>              Serve independent token requests with resident weights");
 }
 
 bool parse_nonnegative(std::string_view s, int& result) {
@@ -42,17 +43,8 @@ bool parse_token_ids(std::string_view text, size_t limit, std::vector<int>& ids)
     }
 }
 
-int generate_from_token_ids(const char* path) {
-    inkling2::EngineOptions opts{};
-    opts.strata_path = path;
-
-    std::string line;
-    for (int c; (c = std::cin.get()) != '\n';) {
-        if (c == EOF || line.size() >= 49152) return 1;
-        line.push_back(static_cast<char>(c));
-    }
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    std::string_view fields{line};
+int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOptions& opts,
+                     bool& loaded, std::string_view fields) {
     const auto first = fields.find('\t');
     int max_new;
     if (first == std::string_view::npos || !parse_nonnegative(fields.substr(0, first), max_new)
@@ -64,8 +56,12 @@ int generate_from_token_ids(const char* path) {
         || !parse_token_ids(fields.substr(0, second), 8, stop_ids)
         || !parse_token_ids(fields.substr(second + 1), static_cast<size_t>(opts.max_seq_len - max_new), input_ids)) return 1;
 
-    inkling2::Inkling2Engine engine;
-    if (!engine.load(opts)) return 2;
+    if (!loaded) {
+        if (!engine.load(opts)) return 2;
+        loaded = true;
+    } else if (!engine.reset_sequence()) {
+        return 3;
+    }
     const int vocab_size = engine.file().config().unpadded_vocab_size;
     const auto out_of_range = [vocab_size](int id) { return id < 0 || id >= vocab_size; };
     if (std::any_of(input_ids.begin(), input_ids.end(), out_of_range)
@@ -91,6 +87,37 @@ int generate_from_token_ids(const char* path) {
     return std::cout ? 0 : 4;
 }
 
+int generate_from_token_ids(const char* path, bool resident) {
+    inkling2::EngineOptions opts{};
+    opts.strata_path = path;
+    inkling2::Inkling2Engine engine;
+    bool loaded = false;
+    do {
+        std::string line;
+        for (int c; (c = std::cin.get()) != '\n';) {
+            if (c == EOF) return resident && line.empty() && std::cin.eof() ? 0 : 1;
+            if (line.size() >= 49152) return 1;
+            line.push_back(static_cast<char>(c));
+        }
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (resident && line == "warmup") {
+            if (!loaded && !engine.load(opts)) {
+                std::cout << "error\t2" << std::endl;
+                return 2;
+            }
+            loaded = true;
+            std::cout << "ready" << std::endl;
+            continue;
+        }
+        const int status = generate_request(engine, opts, loaded, line);
+        if (status != 0) {
+            if (resident) std::cout << "error\t" << status << std::endl;
+            return status;
+        }
+    } while (resident);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -101,8 +128,8 @@ int main(int argc, char** argv) {
 
     const std::string cmd = argv[1];
 
-    if (cmd == "generate-token-ids" && argc == 3) {
-        return generate_from_token_ids(argv[2]);
+    if ((cmd == "generate-token-ids" || cmd == "serve-token-ids") && argc == 3) {
+        return generate_from_token_ids(argv[2], cmd == "serve-token-ids");
     }
 
     if (cmd == "bench-tc") {

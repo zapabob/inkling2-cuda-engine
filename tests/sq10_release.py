@@ -27,7 +27,23 @@ def main() -> None:
     actual = result.stdout.rstrip("\r\n")
     if actual != "stop\t19":
         raise SystemExit(f"SQ-10 reference mismatch: expected token 19 followed by a stop, received {actual!r}")
-    print("SQ-10 CUDA reference response passed")
+    request = f"8\t200006,200010,199999\t{inputs}\n"
+    # Place a different sequence between the two identical prompts to detect
+    # convolution or KV state leaking from one client to the next.
+    different = "1\t199999\t200002,15,17,19,21\n"
+    with subprocess.Popen([str(engine), "serve-token-ids", str(model)], text=True,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as resident:
+        try:
+            output, _ = resident.communicate("warmup\n" + request + different + request, timeout=600)
+        except subprocess.TimeoutExpired:
+            resident.kill()
+            resident.communicate()
+            raise
+    lines = output.splitlines()
+    if (resident.returncode or len(lines) != 4 or lines[0] != "ready" or
+            lines[1] != actual or lines[3] != actual or not lines[2].startswith(("length\t", "stop\t"))):
+        raise SystemExit(f"Resident response mismatch on {model.name}: {lines!r}")
+    print(f"{model.name}: one-shot and resident CUDA reference responses passed")
 
 
 if __name__ == "__main__":
