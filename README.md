@@ -18,6 +18,10 @@ Use the original SQ-10 model and its sibling `tokenizer.json` for the release su
 
 ### Windows release workflow
 
+Pushes to `main` and pull requests run the Linux CUDA 13.5 build and exercise the native
+token protocol on a hosted CPU runner before packaging the source. The hardware release
+suite below additionally checks CUDA execution and generation with the original weights.
+
 From the [Inkling2-OS checkout](https://github.com/zapabob/inkling2-os), run
 `scripts/qualify-native-pair.ps1 -WindowsOnly` against this engine checkout and all three
 SC117 model files. Each model must return the reference token and stop, both in a fresh

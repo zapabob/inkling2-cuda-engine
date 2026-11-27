@@ -1,13 +1,38 @@
-name: Stage Inkling2 CUDA Engine source
+name: Build and stage Inkling2 CUDA Engine
 
 on:
+  pull_request:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  linux-cuda:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install CUDA 13.5 build dependencies
+        run: |
+          curl --fail --silent --show-error --location https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o "$RUNNER_TEMP/cuda-keyring.deb"
+          echo "d2a6b11c096396d868758b86dab1823b25e14d70333f1dfa74da5ddaf6a06dba  $RUNNER_TEMP/cuda-keyring.deb" | sha256sum --check
+          sudo dpkg -i "$RUNNER_TEMP/cuda-keyring.deb"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build libssl-dev liburing-dev cuda-nvcc-13-5=13.5.37-1 cuda-cudart-dev-13-5=13.5.37-1 cuda-cccl-13-5
+      - name: Compile the Blackwell runtime and CUDA test executable
+        env:
+          CUDACXX: /usr/local/cuda-13.5/bin/nvcc
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=/usr/local/cuda-13.5
+          cmake --build build --parallel 2
+      - name: Check resident and one-shot protocol handling on the host
+        run: python3 tests/token_protocol.py build/inkling2-engine
+
   source-candidate:
+    needs: linux-cuda
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
