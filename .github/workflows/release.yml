@@ -1,0 +1,55 @@
+name: Release Inkling2 CUDA Engine
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  package-source-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Package source tarball and checksum
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p release-dist
+          tar -czf "release-dist/inkling2-cuda-engine-${TAG}-src.tar.gz" \
+            --exclude='.git' \
+            --exclude='release-dist' \
+            .
+          (cd release-dist && sha256sum * > SHA256SUMS-src.txt)
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" release-dist/* --clobber
+          else
+            gh release create "${TAG}" release-dist/* \
+              --title "Inkling2 CUDA Engine ${TAG}" \
+              --notes "Automated source archive for ${TAG}. Pre-compiled NVIDIA Blackwell (CUDA 13.5 sm_120a) binaries are attached from the local CUDA 13.5 build host."
+          fi
