@@ -1,0 +1,24 @@
+# Build artefacts & binaries
+/bin/
+/build/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.dll
+*.so
+
+# Model weights & local logs
+*.strata
+*.gguf
+*.safetensors
+/_docs/
+
+# IDE & OS
+.vs/
+.vscode/
+.DS_Store
+Thumbs.db
