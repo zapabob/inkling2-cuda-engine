@@ -332,6 +332,59 @@ bool test_nvfp4_tensor_core_smoke() {
     return (ce == cudaSuccess) && (max_err < 1e-3f);
 }
 
+bool test_so8t_octonion_tensor_core_accuracy() {
+    constexpr int M = 128, in_groups = 16, out_groups = 16;  // 128 x 128 x 128
+    constexpr int K = in_groups * 8, N = out_groups * 8;
+    std::vector<__half> hX(M * K), hW(out_groups * in_groups * 8);
+    std::vector<float> hY(M * N, 0.0f);
+    for (int i = 0; i < M * K; ++i) {
+        hX[i] = __float2half(static_cast<float>((i * 17) % 13 - 6) * 0.125f);
+    }
+    for (int i = 0; i < out_groups * in_groups * 8; ++i) {
+        hW[i] = __float2half(static_cast<float>((i * 11) % 9 - 4) * 0.125f);
+    }
+
+    __half *dX = nullptr, *dW = nullptr;
+    float* dY = nullptr;
+    cudaMalloc(&dX, hX.size() * sizeof(__half));
+    cudaMalloc(&dW, hW.size() * sizeof(__half));
+    cudaMalloc(&dY, hY.size() * sizeof(float));
+    cudaMemcpy(dX, hX.data(), hX.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(dW, hW.data(), hW.size() * sizeof(__half), cudaMemcpyHostToDevice);
+
+    inkling2::kernels::launch_so8t_octonion_tc_gemm_sm120(dX, dW, dY, M, in_groups, out_groups, nullptr);
+    const cudaError_t ce = cudaDeviceSynchronize();
+    cudaMemcpy(hY.data(), dY, hY.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(dX); cudaFree(dW); cudaFree(dY);
+
+    // Exact FP64 CPU Cayley-Dickson octonion reference check on sampled rows
+    static constexpr uint8_t kNegMask[8] = {0x00, 0x95, 0x39, 0x53, 0xe1, 0x8b, 0x27, 0x4d};
+    float max_err = 0.0f;
+    for (int r = 0; r < M; r += 17) {
+        for (int og = 0; og < out_groups; ++og) {
+            double acc[8] = {};
+            for (int ig = 0; ig < in_groups; ++ig) {
+                const __half* x8 = hX.data() + static_cast<size_t>(r) * K + ig * 8;
+                const __half* w8 = hW.data() + (static_cast<size_t>(og) * in_groups + ig) * 8;
+                for (int a = 0; a < 8; ++a) {
+                    const double xa = static_cast<double>(__half2float(x8[a]));
+                    for (int k = 0; k < 8; ++k) {
+                        const double s = ((kNegMask[a] >> k) & 1u) ? -1.0 : 1.0;
+                        acc[k] += xa * s * static_cast<double>(__half2float(w8[a ^ k]));
+                    }
+                }
+            }
+            for (int k = 0; k < 8; ++k) {
+                const float got = hY[static_cast<size_t>(r) * N + og * 8 + k];
+                max_err = std::max(max_err, std::fabs(got - static_cast<float>(acc[k])));
+            }
+        }
+    }
+    IK_LOG_INFO("Test", "SO(8)T Octonion sm_120a Tensor Core GEMM (1/8 params) status=",
+                cudaGetErrorString(ce), " max_abs_err=", max_err);
+    return (ce == cudaSuccess) && (max_err < 2e-2f);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -349,6 +402,7 @@ int main(int argc, char** argv) {
     if (!test_bf16_decode_projection())  { IK_LOG_ERROR("Test", "FAIL: BF16 decode projection"); ++failed; }
     if (!test_int8_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: INT8 TC"); ++failed; }
     if (!test_nvfp4_tensor_core_smoke())   { IK_LOG_ERROR("Test", "FAIL: NVFP4 TC"); ++failed; }
+    if (!test_so8t_octonion_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: SO(8)T Octonion TC"); ++failed; }
     if (!test_relative_logits())         { IK_LOG_ERROR("Test", "FAIL: relative logits"); ++failed; }
     if (!test_grouped_q8_tensor_core()) { IK_LOG_ERROR("Test", "FAIL: grouped Q8 Tensor Core"); ++failed; }
     if (!test_q8_group_rounding())       { IK_LOG_ERROR("Test", "FAIL: Q8 group rounding"); ++failed; }

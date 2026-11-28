@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -214,5 +215,16 @@ void launch_logit_softcap(float* logits, int V, float cap, cudaStream_t stream);
 
 /// Argmax on device logits -> single int32 token id.
 void launch_argmax(const float* logits, int* out_token, int V, cudaStream_t stream);
+
+/// SO(8)T Octonion (O) Tensor Core GEMM (Gen-3 Direct PTX ldmatrix.x4 + mma.m16n8k16 + SHFL.BFLY R(w)).
+/// Computes Y[M, 8*out_groups] (FP32) = OctonionMatMul(X[M, 8*in_groups] FP16, W_oct[out_groups, in_groups, 8] FP16)
+/// with 1/8th parameter compression and 48KB 3-stage XOR-swizzled shared memory pipeline.
+void launch_so8t_octonion_tc_gemm_sm120(const __half* X,
+                                        const __half* W_oct,
+                                        float* Y,
+                                        int M,
+                                        int in_groups,
+                                        int out_groups,
+                                        cudaStream_t stream);
 
 }  // namespace inkling2::kernels
