@@ -16,6 +16,7 @@ namespace {
 
 void log_usage() {
     IK_LOG_INFO("CLI", "Usage: inkling2-engine <command> [options]");
+    IK_LOG_INFO("CLI", "  --version                                  Print the runtime version");
     IK_LOG_INFO("CLI", "  bench-replay <path.strata> <csv-token-ids> Measure identical inputs for kernel comparisons");
     IK_LOG_INFO("CLI", "  bench-tc                                   Run CUDA 13.5 sm_120a Tensor Core benchmark (BF16/INT8/NVFP4)");
     IK_LOG_INFO("CLI", "  inspect <path.strata>                      Inspect .strata v1.1 header, manifest, and expert distribution");
@@ -168,6 +169,10 @@ int main(int argc, char** argv) {
     }
 
     const std::string cmd = argv[1];
+    if (cmd == "--version" && argc == 2) {
+        std::cout << INKLING2_VERSION << '\n';
+        return 0;
+    }
 
     if ((cmd == "generate-token-ids" || cmd == "serve-token-ids") && (argc == 3 || argc == 5)) {
         int context = inkling2::EngineOptions{}.max_seq_len;

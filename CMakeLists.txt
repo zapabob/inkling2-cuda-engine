@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 # The model uses Blackwell-specific Tensor Core instructions.
 set(CMAKE_CUDA_ARCHITECTURES 120a)
-project(inkling2_cuda_engine VERSION 1.0.0 LANGUAGES CXX CUDA)
+project(inkling2_cuda_engine VERSION 1.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -81,6 +81,7 @@ set_target_properties(inkling2_core PROPERTIES
 )
 
 add_executable(inkling2-engine src/main.cpp)
+target_compile_definitions(inkling2-engine PRIVATE INKLING2_VERSION="${PROJECT_VERSION}")
 target_link_libraries(inkling2-engine PRIVATE inkling2_core)
 target_compile_options(inkling2-engine PRIVATE ${host_options})
 install(TARGETS inkling2-engine RUNTIME DESTINATION bin)

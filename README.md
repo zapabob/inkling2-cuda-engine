@@ -1,4 +1,6 @@
-# Inkling2 CUDA Engine
+# Inkling2 CUDA Engine 1.1.0
+
+For Windows on an RTX 5060 Ti 16 GB, download the [engine ZIP](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.1.0) and [Inkling2 Desktop 1.1.0](https://github.com/zapabob/inkling2-os/releases/tag/v1.1.0). Extract the engine ZIP into the desktop's `bin` directory. Run `./bin/inkling2-engine.exe --version` from the desktop directory to check the installed runtime. The expected result is `1.1.0`.
 
 Inkling2 is a native C++20 and CUDA 13.5 runtime for SC117 Inkling-2-Mini `.strata` v1.1 models on Blackwell `sm_120a`. The decoder uses Q8 row projections, S_K and NVFP4 experts, a K8V8 cache, and the model’s short convolution, depth mixing and cross-pass controllers. The model execution follows the [Strata Inkling2 implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
 
@@ -12,7 +14,7 @@ SC117 has 48 logical layer visits. Each of the 40 sliding-window visits keeps up
 
 ### Hardware checks for this revision
 
-On Windows with an RTX 5060 Ti 16 GB, the CUDA boundary tests passed. A resident SQ-10 worker loaded with `--context 131072`, answered the short reference prompts and stopped at the expected token. The paired Windows installation and release require the same qualification on SQ-15 and SQ-20. Full-window document recall and throughput remain unmeasured.
+Windows release qualification runs the three original weights in sequence. Each fresh worker and each 131,072-position resident worker must answer the short arithmetic prompt with `4` and stop. The suite also checks a forced token, a choice scored by the model, sequence reset and the sliding-window boundary. Full-window document recall and throughput remain unmeasured.
 
 ## Build and test
 
@@ -39,7 +41,7 @@ process and after an intervening request to a resident worker. Main branch CI bu
 candidate. A completed three-model qualification binds that source to the Windows archives.
 Use the OS promotion script with `-Stage Install`
 to install the tested binaries over the local pair and retain the previous copies.
-After verifying chat on the installed port, run `-Stage Publish` with a fresh Windows tag
+After verifying chat on the installed port, run `-Stage Publish` with the matching version tag
 to publish the matching engine and console archives. The model weights are supplied locally.
 
 ## SC117 expert storage
