@@ -1,8 +1,8 @@
-# Inkling2 CUDA Engine 1.2.0
+# Inkling2 CUDA Engine 1.3.0
 
 A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits on Blackwell `sm_120a` and places routed experts across GPU memory, pinned host RAM and storage. The Windows desktop and its Hermes integration use this runtime.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.2.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.2.0)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.3.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.3.0)
 
 ## Run a model
 
@@ -14,7 +14,7 @@ Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zst
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.2.0`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.3.0`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
@@ -28,7 +28,20 @@ The resident Windows desktop gives SQ-15 expert cache limits of 6,144 MiB VRAM a
 | `INKLING2_EXPERT_NVME_DIR`, `INKLING2_EXPERT_SATA_DIR`, `INKLING2_EXPERT_USB_DIR` | Existing writable directories for temporary cold-expert caches. Each can hold up to 256 MiB and retains 2 GiB free. |
 | `INKLING2_CUDA_GRAPHS`, `INKLING2_Q8_TENSOR_CORES` | Set to `1` to enable optional attention projection graphs or grouped Q8 Tensor Core decoding. Both default off. |
 
-Version 1.2 stages BF16, INT8 and NVFP4 matrix tiles in shared memory, vectorizes supported decode projections and orders cold reads by file offset. The kernel library also exposes tiled octonion and triality GEMMs for callers with compatible shapes. Native SC117 generation uses the model's original weights and operators. Request logs include input and output tokens, prefill and decode times, expert hits and time spent reading the original file.
+The runtime stages BF16, INT8 and NVFP4 matrix tiles in shared memory, vectorizes supported decode projections and orders cold reads by file offset. The kernel library also exposes tiled octonion and triality GEMMs for callers with compatible shapes. Native SC117 generation uses the model's original weights and operators. Request logs include input and output tokens, prefill and decode times, expert hits and time spent reading the original file.
+
+## Native LoRA adapters
+
+Start `serve-token-ids MODEL --context 4096` and send `warmup` before activating an adapter. The resident protocol accepts the following commands, with a literal tab between fields.
+
+| Fields | Result |
+|---|---|
+| `adapter`, `load`, local file path | Stage a validated IKLORA1 file. |
+| `adapter`, `activate` | Match the loaded model dimension and upload the candidate to the GPU. |
+| `adapter`, `status` | Inspect staged, active and device-ready status. |
+| `adapter`, `deactivate` or `rollback` | Disable the residual or restore the previous snapshot, respectively. |
+
+An active adapter adds a norm-limited low-rank residual to the final hidden state before RMS normalisation. Model weights remain read-only. The default worker has no active adapter. GPU tests compare the residual with a host calculation, including an odd dimension and norm clamping. Task accuracy and behaviour of a trained adapter depend on its weights. The desktop's HTTP learning routes do not activate native worker adapters.
 
 ## Context and token protocol
 
@@ -46,4 +59,4 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.2.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
+CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.3.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).

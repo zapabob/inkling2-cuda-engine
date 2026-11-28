@@ -719,6 +719,9 @@ bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
 
     // Final RMSNorm + Unembed + Softcapping + Argmax
     kernels::launch_depth_mix(d_depth_, depth_count, d_h_, d_final_query_, d_sub_input_, D, compute_stream_);
+    if (lora_adapter_.is_active()) {
+        lora_adapter_.apply_residual_device(d_sub_input_, static_cast<uint32_t>(D), compute_stream_);
+    }
     kernels::launch_rmsnorm(d_sub_input_, reinterpret_cast<const float*>(d_final_norm_), d_norm_, D,
                             cfg.rms_norm_eps, compute_stream_);
     if (unembed_fmt_ == QuantFormat::BF16) {

@@ -10,6 +10,10 @@ def main() -> None:
     engine = Path(sys.argv[1]).resolve(strict=True)
     cases = [
         ("serve-token-ids", "", 0, ""),
+        ("serve-token-ids", "adapter\tactivate\n", 0, "adapter\terr\tload the base model before activation\n"),
+        ("serve-token-ids", "adapter\trollback\n", 0, "adapter\terr\tload the base model before rollback\n"),
+        ("serve-token-ids", "adapter\tstatus\n", 0,
+         "adapter\tstatus\tloaded=0,active=0,device_ready=0,rank=0,hidden_dim=0,steps=0\n"),
         ("generate-token-ids", "", 1, ""),
         ("serve-token-ids", "0\t1\t2\n", 1, "error\t1\n"),
         ("serve-token-ids", "1024\t1\t2\n", 2, "error\t2\n"),

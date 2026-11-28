@@ -1,3 +1,5 @@
+#include <limits>
+#include "inkling2/lora_adapter.hpp"
 #include "inkling2/cuda_kernels.cuh"
 #include "inkling2/engine.hpp"
 #include "inkling2/logging.hpp"
@@ -6,7 +8,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstring>
 #include <string_view>
@@ -471,6 +475,118 @@ bool test_so8t_triality_triple_tc_accuracy() {
 
 }  // namespace
 
+bool test_lora_adapter_interface() {
+    inkling2::LoraAdapterManager mgr;
+    constexpr uint32_t dim = 8;
+    constexpr uint32_t rank = 2;
+    std::string err;
+
+    std::vector<float> a(rank * dim, 0.25f);
+    std::vector<float> b(dim * rank, 0.5f);
+    if (!mgr.load_adapter_memory(dim, rank, 2.0f, 1, a, b, err)) {
+        IK_LOG_ERROR("Test", "LoRA load_adapter_memory failed: ", err);
+        return false;
+    }
+    if (mgr.activate_adapter(0, err) || mgr.adapter_status().active) return false;
+    if (!mgr.validate_adapter(dim, err)) {
+        IK_LOG_ERROR("Test", "LoRA validate_adapter failed: ", err);
+        return false;
+    }
+
+    // Inactive adapter must leave base output bit-identical.
+    const float x[dim] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float y_inactive[dim] = {2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f};
+    mgr.apply_residual(x, y_inactive, dim);
+    for (float v : y_inactive) {
+        if (v != 2.0f) return false;
+    }
+
+    // Active adapter applies W_effective residual on both host reference and GPU device kernel.
+    if (!mgr.activate_adapter(dim, err)) return false;
+    if (!mgr.adapter_status().device_ready) return false;
+    float y_active[dim] = {2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f};
+    mgr.apply_residual(x, y_active, dim, 100.0f);
+    if (std::fabs(y_active[0] - 4.0f) > 1e-4f) return false;
+
+    float* d_h = nullptr;
+    float h_gpu_in[dim] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float h_gpu_out[dim]{};
+    bool gpu_ok = cudaMalloc(&d_h, dim * sizeof(float)) == cudaSuccess
+        && cudaMemcpy(d_h, h_gpu_in, dim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (gpu_ok) {
+        mgr.apply_residual_device(d_h, dim, nullptr, 100.0f);
+        gpu_ok = cudaDeviceSynchronize() == cudaSuccess
+            && cudaMemcpy(h_gpu_out, d_h, dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    if (d_h) cudaFree(d_h);
+    // Expected on GPU: h_in (1.0) + delta (2.0) = 3.0
+    if (!gpu_ok || std::fabs(h_gpu_out[0] - 3.0f) > 1e-4f) {
+        IK_LOG_ERROR("Test", "LoRA GPU kernel residual mismatch: got=", h_gpu_out[0]);
+        return false;
+    }
+
+    // Validation rejection must retain the previous active device allocation.
+    if (mgr.activate_adapter(dim + 1, err) || !mgr.adapter_status().device_ready) return false;
+    auto invalid_a = a;
+    invalid_a[0] = std::numeric_limits<float>::quiet_NaN();
+    if (mgr.load_adapter_memory(dim, rank, 2.0f, 2, invalid_a, b, err)
+        || !mgr.adapter_status().device_ready) return false;
+
+    mgr.deactivate_adapter();
+    if (mgr.adapter_status().active || mgr.adapter_status().device_ready) return false;
+    if (!mgr.rollback_adapter(err) || !mgr.adapter_status().device_ready) return false;
+
+    IK_LOG_INFO("Test", "Dynamic LoRA GPU kernel + adapter interface verified (host/GPU match, rollback OK)");
+    return true;
+}
+
+bool test_lora_odd_dimension_and_clamp() {
+    constexpr uint32_t dim = 257;
+    constexpr uint32_t rank = 3;
+    std::vector<float> a(dim * rank), b(dim * rank), input(dim);
+    for (uint32_t i = 0; i < dim; ++i) {
+        input[i] = static_cast<float>(i % 13) * 0.05f;
+        for (uint32_t r = 0; r < rank; ++r) {
+            a[r * dim + i] = static_cast<float>((i + r) % 7) * 0.01f;
+            b[i * rank + r] = static_cast<float>((i + 2 * r) % 11) * 0.02f;
+        }
+    }
+    inkling2::LoraAdapterManager mgr;
+    std::string err;
+    if (!mgr.load_adapter_memory(dim, rank, 3.0f, 1, a, b, err)
+        || !mgr.activate_adapter(dim, err)) return false;
+    auto expected = input;
+    mgr.apply_residual(input.data(), expected.data(), dim, 0.25f);
+    float* device = nullptr;
+    if (cudaMalloc(&device, dim * sizeof(float)) != cudaSuccess) return false;
+    auto actual = input;
+    bool ok = cudaMemcpy(device, input.data(), dim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        mgr.apply_residual_device(device, dim, nullptr, 0.25f);
+        ok = cudaDeviceSynchronize() == cudaSuccess
+            && cudaMemcpy(actual.data(), device, dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    for (uint32_t i = 0; i < dim; ++i) {
+        ok = ok && std::isfinite(actual[i]) && std::fabs(actual[i] - expected[i]) <= 1e-5f;
+    }
+    // Finite file values can still overflow arithmetic. Reject the complete
+    // candidate residual before modifying any element of the hidden state.
+    std::fill(a.begin(), a.end(), std::numeric_limits<float>::max());
+    std::fill(b.begin(), b.end(), std::numeric_limits<float>::max());
+    ok = ok && mgr.load_adapter_memory(dim, rank, 3.0f, 2, a, b, err)
+        && mgr.activate_adapter(dim, err);
+    expected = input;
+    mgr.apply_residual(input.data(), expected.data(), dim, 0.25f);
+    if (ok) {
+        ok = cudaMemcpy(device, input.data(), dim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+        mgr.apply_residual_device(device, dim, nullptr, 0.25f);
+        ok = ok && cudaDeviceSynchronize() == cudaSuccess
+            && cudaMemcpy(actual.data(), device, dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    cudaFree(device);
+    return ok && expected == input && actual == input;
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--sq10-directory") {
         return test_sq10_expert_directory(argv[2]) ? 0 : 1;
@@ -494,6 +610,9 @@ int main(int argc, char** argv) {
     if (!test_context_boundary(false) || !test_context_boundary(true)) {
         IK_LOG_ERROR("Test", "FAIL: 131072-position global attention or sliding cache wrap"); ++failed;
     }
+
+    if (!test_lora_odd_dimension_and_clamp()) { IK_LOG_ERROR("Test", "FAIL: LoRA odd dimensions and clamp"); ++failed; }
+    if (!test_lora_adapter_interface()) { IK_LOG_ERROR("Test", "FAIL: Dynamic LoRA adapter interface"); ++failed; }
 
     if (failed == 0) {
         IK_LOG_INFO("Test", "All CUDA 13.5 sm_120a tests passed");

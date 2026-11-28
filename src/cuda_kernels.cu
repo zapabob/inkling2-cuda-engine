@@ -2001,4 +2001,98 @@ cudaError_t launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
     return cudaGetLastError();
 }
 
+namespace {
+
+__global__ void kernel_lora_project_a(const float* __restrict__ A,
+                                      const float* __restrict__ h,
+                                      float* __restrict__ z,
+                                      int D,
+                                      int rank) {
+    const int r = blockIdx.x;
+    if (r >= rank) return;
+    __shared__ float ssum[8];
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    const float* row = A + static_cast<size_t>(r) * D;
+    for (int j = tid; j < D; j += blockDim.x) {
+        acc = fmaf(row[j], h[j], acc);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    if ((tid & 31) == 0) ssum[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        const int nw = blockDim.x >> 5;
+        for (int w = 0; w < nw; ++w) total += ssum[w];
+        z[r] = total;
+    }
+}
+
+__global__ void kernel_lora_project_b_norm(const float* __restrict__ B,
+                                           const float* __restrict__ z,
+                                           float* __restrict__ delta,
+                                           float* __restrict__ norm_sq,
+                                           int D,
+                                           int rank,
+                                           float scale) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    float val = 0.0f;
+    if (i < D) {
+        const float* row = B + static_cast<size_t>(i) * rank;
+        float acc = 0.0f;
+        for (int r = 0; r < rank; ++r) {
+            acc = fmaf(row[r], z[r], acc);
+        }
+        val = acc * scale;
+        delta[i] = val;
+    }
+    float sq = val * val;
+    for (int off = 16; off > 0; off >>= 1) {
+        sq += __shfl_down_sync(0xFFFFFFFFu, sq, off);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        atomicAdd(norm_sq, sq);
+    }
+}
+
+__global__ void kernel_lora_clamped_add(float* __restrict__ h,
+                                        const float* __restrict__ delta,
+                                        const float* __restrict__ norm_sq,
+                                        int D,
+                                        float max_delta_norm) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    const float norm = sqrtf(*norm_sq);
+    // Reject a non-finite candidate before touching the base hidden state.
+    if (!isfinite(norm)) return;
+    const float factor = (max_delta_norm > 0.0f && norm > max_delta_norm && norm > 1e-8f)
+        ? (max_delta_norm / norm)
+        : 1.0f;
+    h[i] = fmaf(delta[i], factor, h[i]);
+}
+
+}  // namespace
+
+void launch_lora_residual_f32(const float* d_A,
+                              const float* d_B,
+                              float* d_h,
+                              float* d_z,
+                              float* d_delta,
+                              float* d_norm_sq,
+                              int D,
+                              int rank,
+                              float alpha,
+                              float max_delta_norm,
+                              cudaStream_t stream) {
+    if (D <= 0 || rank <= 0) return;
+    cudaMemsetAsync(d_norm_sq, 0, sizeof(float), stream);
+    kernel_lora_project_a<<<rank, 256, 0, stream>>>(d_A, d_h, d_z, D, rank);
+    const int blocks = (D + 255) / 256;
+    const float scale = alpha / static_cast<float>(rank);
+    kernel_lora_project_b_norm<<<blocks, 256, 0, stream>>>(d_B, d_z, d_delta, d_norm_sq, D, rank, scale);
+    kernel_lora_clamped_add<<<blocks, 256, 0, stream>>>(d_h, d_delta, d_norm_sq, D, max_delta_norm);
+}
+
 }  // namespace inkling2::kernels

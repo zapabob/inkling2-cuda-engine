@@ -147,6 +147,61 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     return std::cout ? 0 : 4;
 }
 
+bool handle_adapter_command(inkling2::Inkling2Engine& engine, bool loaded, std::string_view cmd) {
+    std::string err;
+    const uint32_t expected_dim = loaded ? static_cast<uint32_t>(engine.file().config().hidden_size) : 0u;
+    if (cmd == "status") {
+        const auto st = engine.lora_adapter().adapter_status();
+        std::cout << "adapter\tstatus\tloaded=" << (st.loaded ? 1 : 0)
+                  << ",active=" << (st.active ? 1 : 0)
+                  << ",device_ready=" << (st.device_ready ? 1 : 0)
+                  << ",rank=" << st.rank
+                  << ",hidden_dim=" << st.hidden_dim
+                  << ",steps=" << st.evolution_steps << std::endl;
+        return true;
+    }
+    if (cmd.starts_with("load\t")) {
+        const std::string path(cmd.substr(5));
+        if (engine.lora_adapter().load_adapter(path, err)) {
+            std::cout << "adapter\tok\tloaded" << std::endl;
+        } else {
+            std::cout << "adapter\terr\t" << err << std::endl;
+        }
+        return true;
+    }
+    if (cmd == "activate") {
+        if (!loaded) {
+            std::cout << "adapter\terr\tload the base model before activation" << std::endl;
+            return true;
+        }
+        if (engine.lora_adapter().activate_adapter(expected_dim, err)) {
+            std::cout << "adapter\tok\tactive" << std::endl;
+        } else {
+            std::cout << "adapter\terr\t" << err << std::endl;
+        }
+        return true;
+    }
+    if (cmd == "deactivate") {
+        engine.lora_adapter().deactivate_adapter();
+        std::cout << "adapter\tok\tinactive" << std::endl;
+        return true;
+    }
+    if (cmd == "rollback") {
+        if (!loaded) {
+            std::cout << "adapter\terr\tload the base model before rollback" << std::endl;
+            return true;
+        }
+        if (engine.lora_adapter().rollback_adapter(err)) {
+            std::cout << "adapter\tok\trolled_back" << std::endl;
+        } else {
+            std::cout << "adapter\terr\t" << err << std::endl;
+        }
+        return true;
+    }
+    std::cout << "adapter\terr\tunknown adapter command" << std::endl;
+    return true;
+}
+
 int generate_from_token_ids(const char* path, bool resident, int context) {
     inkling2::EngineOptions opts{};
     opts.strata_path = path;
@@ -169,6 +224,10 @@ int generate_from_token_ids(const char* path, bool resident, int context) {
             }
             loaded = true;
             std::cout << "ready" << std::endl;
+            continue;
+        }
+        if (resident && std::string_view(line).starts_with("adapter\t")) {
+            handle_adapter_command(engine, loaded, std::string_view(line).substr(8));
             continue;
         }
         const int status = generate_request(engine, opts, loaded, line);

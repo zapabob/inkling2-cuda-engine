@@ -210,6 +210,21 @@ void launch_softcap_swiglu(const float* gate_up,
 /// Weighted residual add: y[i] += weight * x[i]
 void launch_weighted_add(float* y, const float* x, float weight, int D, cudaStream_t stream);
 
+/// Dynamic LoRA GPU residual injection (Neon Phase 6.1):
+/// Computes z = A @ h, delta = (alpha / rank) * (B @ z), L2-clamps delta to max_delta_norm,
+/// and adds in-place to h[0..D-1] on device without touching base weights W0.
+void launch_lora_residual_f32(const float* d_A,
+                              const float* d_B,
+                              float* d_h,
+                              float* d_z,
+                              float* d_delta,
+                              float* d_norm_sq,
+                              int D,
+                              int rank,
+                              float alpha,
+                              float max_delta_norm,
+                              cudaStream_t stream);
+
 /// Final logit softcapping: y[i] = cap * tanh(x[i] / cap)
 void launch_logit_softcap(float* logits, int V, float cap, cudaStream_t stream);
 
