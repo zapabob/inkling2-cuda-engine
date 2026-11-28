@@ -503,14 +503,17 @@ kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
                 a_reg[wi][1] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][r1][kb_lo]);
                 a_reg[wi][2] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][r0][kb_hi]);
                 a_reg[wi][3] = *reinterpret_cast<const uint32_t*>(&smem_a[stage][r1][kb_hi]);
-                sfa_reg[wi] = *reinterpret_cast<const uint32_t*>(&smem_sfa[stage][warp_m + wi * 16 + (lane_id & 15)][sf_off]);
+                // With thread-id-a = 0 the first two lanes of a quad supply
+                // the scale vectors for its lower and upper output rows.
+                const int scale_row = r0 + (thread_in_group & 1) * 8;
+                sfa_reg[wi] = *reinterpret_cast<const uint32_t*>(&smem_sfa[stage][scale_row][sf_off]);
             }
             #pragma unroll
             for (int wj = 0; wj < 2; ++wj) {
                 const int bn = warp_n + wj * 8 + group_id;
                 b_reg[wj][0] = *reinterpret_cast<const uint32_t*>(&smem_b[stage][bn][kb_lo]);
                 b_reg[wj][1] = *reinterpret_cast<const uint32_t*>(&smem_b[stage][bn][kb_hi]);
-                sfb_reg[wj] = *reinterpret_cast<const uint32_t*>(&smem_sfb[stage][warp_n + wj * 8 + (lane_id & 7)][sf_off]);
+                sfb_reg[wj] = *reinterpret_cast<const uint32_t*>(&smem_sfb[stage][bn][sf_off]);
             }
 
             const uint16_t bid = 0;

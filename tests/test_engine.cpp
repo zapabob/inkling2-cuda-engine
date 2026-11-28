@@ -297,8 +297,23 @@ bool test_int8_tensor_core_accuracy(int M = 32, int N = 16, int K = 64) {
 }
 
 bool test_nvfp4_tensor_core_smoke(int M = 32, int N = 16, int K = 64) {
-    // E2M1 code 2 = 1.0f; packed byte 0x22 = (1.0, 1.0). UE4M3 0x38 = 1.0f (exp=7, man=0).
-    // Expected dot product of 64 ones = 64.0f.
+    // Packed 0x22 holds two E2M1 ones. Scale each row and K block
+    // independently so a scale supplied by the wrong lane is observable.
+    constexpr uint8_t scale_codes[] = {0x30, 0x38, 0x40};
+    constexpr float scale_values[] = {0.5f, 1.0f, 2.0f};
+    const int blocks = K / 16;
+    std::vector<uint8_t> scale_a(M * blocks);
+    std::vector<uint8_t> scale_b(N * blocks);
+    for (int row = 0; row < M; ++row) {
+        for (int k = 0; k < blocks; ++k) {
+            scale_a[row * blocks + k] = scale_codes[(row + k) % 3];
+        }
+    }
+    for (int col = 0; col < N; ++col) {
+        for (int k = 0; k < blocks; ++k) {
+            scale_b[col * blocks + k] = scale_codes[(col + 2 * k) % 3];
+        }
+    }
     uint8_t *dA = nullptr, *dAsf = nullptr, *dB = nullptr, *dBsf = nullptr;
     float* dC = nullptr;
     cudaMalloc(&dA, M * (K / 2));
@@ -308,9 +323,9 @@ bool test_nvfp4_tensor_core_smoke(int M = 32, int N = 16, int K = 64) {
     cudaMalloc(&dC, M * N * sizeof(float));
 
     cudaMemset(dA, 0x22, M * (K / 2));
-    cudaMemset(dAsf, 0x38, M * (K / 16));
+    cudaMemcpy(dAsf, scale_a.data(), scale_a.size(), cudaMemcpyHostToDevice);
     cudaMemset(dB, 0x22, N * (K / 2));
-    cudaMemset(dBsf, 0x38, N * (K / 16));
+    cudaMemcpy(dBsf, scale_b.data(), scale_b.size(), cudaMemcpyHostToDevice);
 
     inkling2::kernels::launch_gemm_nvfp4_tc_sm120(dA, dAsf, dB, dBsf, dC, 1.0f, M, N, K, nullptr);
     const cudaError_t ce = cudaDeviceSynchronize();
@@ -321,8 +336,16 @@ bool test_nvfp4_tensor_core_smoke(int M = 32, int N = 16, int K = 64) {
     cudaFree(dA); cudaFree(dAsf); cudaFree(dB); cudaFree(dBsf); cudaFree(dC);
 
     float max_err = 0.0f;
-    for (float v : hC) {
-        max_err = std::max(max_err, std::fabs(v - static_cast<float>(K)));
+    for (int row = 0; row < M; ++row) {
+        for (int col = 0; col < N; ++col) {
+            float expected = 0.0f;
+            for (int k = 0; k < blocks; ++k) {
+                expected += 16.0f * scale_values[(row + k) % 3] * scale_values[(col + 2 * k) % 3];
+            }
+            const float actual = hC[row * N + col];
+            if (!std::isfinite(actual)) return false;
+            max_err = std::max(max_err, std::fabs(actual - expected));
+        }
     }
     IK_LOG_INFO("Test", "NVFP4 sm_120a Tensor Core MMA (m16n8k64 block_scale) status=",
                 cudaGetErrorString(ce), " C[0]=", hC[0], " max_abs_err=", max_err);
