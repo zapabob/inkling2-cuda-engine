@@ -43,6 +43,37 @@ bool parse_token_ids(std::string_view text, size_t limit, std::vector<int>& ids)
     }
 }
 
+using ChannelPrefixes = std::vector<std::vector<int>>;
+
+bool parse_channels(std::string_view field, ChannelPrefixes& prefixes) {
+    for (;;) {
+        const auto sep = field.find(';');
+        std::vector<int> ids;
+        if (prefixes.size() >= 129 || !parse_token_ids(field.substr(0, sep), 65, ids)) return false;
+        for (const auto& other : prefixes) {
+            const auto common = std::min(ids.size(), other.size());
+            if (std::equal(ids.begin(), ids.begin() + common, other.begin())) return false;
+        }
+        prefixes.push_back(std::move(ids));
+        if (sep == std::string_view::npos) return true;
+        field.remove_prefix(sep + 1);
+    }
+}
+
+bool select_channel_token(inkling2::Inkling2Engine& engine, ChannelPrefixes& remaining, size_t index, int& next) {
+    if (remaining.empty()) return true;
+    std::vector<int> allowed;
+    for (const auto& prefix : remaining) {
+        const int id = prefix[index];
+        if (std::find(allowed.begin(), allowed.end(), id) == allowed.end()) allowed.push_back(id);
+    }
+    if (!engine.select_allowed_token(allowed, next)) return false;
+    remaining.erase(std::remove_if(remaining.begin(), remaining.end(),
+        [index, next](const auto& prefix) { return prefix[index] != next; }), remaining.end());
+    if (remaining.front().size() == index + 1) remaining.clear();
+    return true;
+}
+
 int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOptions& opts,
                      bool& loaded, std::string_view fields) {
     const auto first = fields.find('\t');
@@ -52,9 +83,12 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     fields.remove_prefix(first + 1);
     const auto second = fields.find('\t');
     std::vector<int> stop_ids, input_ids;
-    if (second == std::string_view::npos
-        || !parse_token_ids(fields.substr(0, second), 8, stop_ids)
-        || !parse_token_ids(fields.substr(second + 1), static_cast<size_t>(opts.max_seq_len - max_new), input_ids)) return 1;
+    if (second == std::string_view::npos || !parse_token_ids(fields.substr(0, second), 8, stop_ids)) return 1;
+    fields.remove_prefix(second + 1);
+    const auto channels = fields.find('\t');
+    ChannelPrefixes prefixes;
+    if (!parse_token_ids(fields.substr(0, channels), static_cast<size_t>(opts.max_seq_len - max_new), input_ids)
+        || (channels != std::string_view::npos && !parse_channels(fields.substr(channels + 1), prefixes))) return 1;
 
     if (!loaded) {
         if (!engine.load(opts)) return 2;
@@ -66,6 +100,11 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     const auto out_of_range = [vocab_size](int id) { return id < 0 || id >= vocab_size; };
     if (std::any_of(input_ids.begin(), input_ids.end(), out_of_range)
         || std::any_of(stop_ids.begin(), stop_ids.end(), out_of_range)) return 1;
+    for (const auto& prefix : prefixes) {
+        if (std::any_of(prefix.begin(), prefix.end(), [&](int id) {
+            return out_of_range(id) || std::find(stop_ids.begin(), stop_ids.end(), id) != stop_ids.end();
+        })) return 1;
+    }
 
     int pos = 0, next = -1;
     for (int id : input_ids) {
@@ -73,7 +112,7 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     }
     std::vector<int> generated;
     for (int i = 0; i < max_new; ++i) {
-        if (out_of_range(next)) return 3;
+        if (!select_channel_token(engine, prefixes, generated.size(), next) || out_of_range(next)) return 3;
         if (std::find(stop_ids.begin(), stop_ids.end(), next) != stop_ids.end()) break;
         generated.push_back(next);
         if (i + 1 < max_new && !engine.forward_step(next, pos++, &next)) return 3;
@@ -98,7 +137,7 @@ int generate_from_token_ids(const char* path, bool resident, int context) {
         for (int c; (c = std::cin.get()) != '\n';) {
             if (c == EOF) return resident && line.empty() && std::cin.eof() ? 0 : 1;
             // Up to six decimal digits and a comma per vocabulary ID, plus the header.
-            if (line.size() >= std::max(size_t{49152}, static_cast<size_t>(context) * 7 + 128)) return 1;
+            if (line.size() >= static_cast<size_t>(context) * 7 + 65536) return 1;
             line.push_back(static_cast<char>(c));
         }
         if (!line.empty() && line.back() == '\r') line.pop_back();

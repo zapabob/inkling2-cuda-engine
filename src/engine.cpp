@@ -747,6 +747,29 @@ bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
     return true;
 }
 
+bool Inkling2Engine::select_allowed_token(const std::vector<int>& allowed, int& next) const {
+    const int vocab = file_.config().unpadded_vocab_size;
+    if (!d_logits_ || allowed.empty() || std::any_of(allowed.begin(), allowed.end(),
+        [vocab](int id) { return id < 0 || id >= vocab; })) return false;
+    if (std::find(allowed.begin(), allowed.end(), next) != allowed.end()) return true;
+    if (allowed.size() == 1) {
+        next = allowed.front();
+        return true;
+    }
+    // forward_step has synchronised the stream. Only a branching header that
+    // rejects the unconstrained argmax needs this host copy (under 1 MiB for SC117).
+    std::vector<float> logits(static_cast<size_t>(vocab));
+    if (cudaMemcpy(logits.data(), d_logits_, logits.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+    int best = -1;
+    for (const int id : allowed) {
+        if (std::isfinite(logits[id]) && (best < 0 || logits[id] > logits[best] ||
+            (logits[id] == logits[best] && id < best))) best = id;
+    }
+    if (best < 0) return false;
+    next = best;
+    return true;
+}
+
 bool Inkling2Engine::benchmark_decode(int n_tokens, DecodeBenchmarkResult& out, const std::vector<int>& replay) {
     if (!replay.empty() && replay.size() != static_cast<size_t>(n_tokens)) return false;
     out = DecodeBenchmarkResult{};

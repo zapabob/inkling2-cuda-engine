@@ -53,6 +53,9 @@ public:
     /// Run a single-token 48-logical-layer (Prelude 0..5 + 3x Loop Core 6..17 + Coda 18..23) step.
     bool forward_step(int token_id, int pos, int* out_next_token);
 
+    /// Choose from the last step's logits while emitting a declared channel header.
+    bool select_allowed_token(const std::vector<int>& allowed, int& next) const;
+
     /// Run an end-to-end multi-token decode benchmark on the loaded SC117 .strata model.
     bool benchmark_decode(int n_tokens, DecodeBenchmarkResult& out, const std::vector<int>& replay = {});
 

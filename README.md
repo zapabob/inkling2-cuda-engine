@@ -61,7 +61,7 @@ inkling2-engine bench /path/to/model.strata 16
 inkling2-engine bench-tc
 ```
 
-For applications, `generate-token-ids` accepts a tab-separated line containing the output token limit, comma-separated stop IDs and comma-separated prompt IDs. It returns the finish reason and generated IDs. Inkling2-OS applies the model’s chat template and tokenizer before passing IDs to this process. Physical Linux generation still needs a hardware run.
+For applications, `generate-token-ids` accepts a tab-separated line containing the output token limit, comma-separated stop IDs and comma-separated prompt IDs. An optional fourth field lists channel headers as semicolon-separated alternatives, each a comma-separated sequence of IDs. The engine takes the highest-scoring allowed token at each header position and then resumes ordinary greedy decoding. Inkling2-OS uses this for automatic text or function selection and applies the model’s chat template and tokenizer. The engine returns the finish reason and generated IDs. Physical Linux generation still needs a hardware run.
 
 ## Licence
 
