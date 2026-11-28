@@ -57,22 +57,51 @@ bool OsRuntime::initialize() {
     // 2. Attempt to enable Large Pages privilege (succeeds if SeLockMemoryPrivilege is granted).
     profile_.large_pages_enabled = try_enable_lock_memory_privilege();
 
-    // 3. Configure CUDA device scheduling for low-latency sync on Blackwell RTX 5060 Ti.
-    //    cudaDeviceScheduleBlockingSync avoids 100% CPU spin on 6C/12T Ryzen while keeping
-    //    DMA/NVMe worker threads completely free.
-    cudaError_t ce = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync | cudaDeviceMapHost);
-    if (ce != cudaSuccess && ce != cudaErrorSetOnActiveProcess) {
-        IK_LOG_WARN("OsRuntime", "cudaSetDeviceFlags warning: ", cudaGetErrorString(ce));
+    int device_count = 0;
+    auto status = cudaGetDeviceCount(&device_count);
+    if (status != cudaSuccess) {
+        IK_LOG_ERROR("OsRuntime", "CUDA device enumeration failed: ", cudaGetErrorString(status));
+        return false;
     }
-    ce = cudaSetDevice(0);
-    if (ce != cudaSuccess) {
-        IK_LOG_ERROR("OsRuntime", "cudaSetDevice(0) failed: ", cudaGetErrorString(ce));
+
+    // This binary contains sm_120a kernels. Prefer memory capacity for the resident
+    // KV cache and expert weights, with CUDA enumeration order breaking ties.
+    int device = -1;
+    size_t largest_memory = 0;
+    for (int ordinal = 0; ordinal < device_count; ++ordinal) {
+        cudaDeviceProp properties{};
+        status = cudaGetDeviceProperties(&properties, ordinal);
+        if (status != cudaSuccess) {
+            IK_LOG_WARN("OsRuntime", "CUDA device ", ordinal, " properties: ", cudaGetErrorString(status));
+            continue;
+        }
+        if (properties.major == 12 && properties.minor == 0 &&
+            properties.totalGlobalMem > largest_memory) {
+            device = ordinal;
+            largest_memory = properties.totalGlobalMem;
+        }
+    }
+    if (device < 0) {
+        IK_LOG_ERROR("OsRuntime", "No available CUDA device supports the sm_120a build");
+        return false;
+    }
+
+    // Apply blocking synchronization to the selected context before making it current.
+    status = cudaInitDevice(device, cudaDeviceScheduleBlockingSync | cudaDeviceMapHost,
+                            cudaInitDeviceFlagsAreValid);
+    if (status != cudaSuccess && status != cudaErrorSetOnActiveProcess) {
+        IK_LOG_ERROR("OsRuntime", "CUDA device ", device, " initialization failed: ", cudaGetErrorString(status));
+        return false;
+    }
+    status = cudaSetDevice(device);
+    if (status != cudaSuccess) {
+        IK_LOG_ERROR("OsRuntime", "CUDA device ", device, " selection failed: ", cudaGetErrorString(status));
         return false;
     }
 
     profile_ = probe_hardware();
     IK_LOG_INFO("OsRuntime",
-                "Initialized: GPU=", profile_.gpu_name,
+                "Initialized: CUDA ordinal=", device, " GPU=", profile_.gpu_name,
                 " sm_", profile_.sm_major, profile_.sm_minor,
                 " (", profile_.sm_count, " SMs)",
                 " CUDA driver=", profile_.cuda_driver_version,
@@ -112,8 +141,9 @@ HardwareProfile OsRuntime::probe_hardware() const {
     cudaDriverGetVersion(&hp.cuda_driver_version);
     cudaRuntimeGetVersion(&hp.cuda_runtime_version);
 
+    int device = -1;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+    if (cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&prop, device) == cudaSuccess) {
         hp.gpu_name = prop.name;
         hp.sm_major = prop.major;
         hp.sm_minor = prop.minor;
