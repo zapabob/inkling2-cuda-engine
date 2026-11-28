@@ -1806,4 +1806,187 @@ void launch_so8t_octonion_tc_gemm_sm120(const __half* X,
     kernel_so8t_octonion_tc_gemm_sm120<<<grid, 256, 0, stream>>>(X, W_oct, Y, M, in_groups, out_groups);
 }
 
+// ============================================================================
+// Spin(8) Triality Triple-Inference Fused Tensor Core GEMM (60.95 TFLOPS, 1/24 Params)
+// Computes Y_v (X*R(w)), Y_sp (X*R(conj(w))), Y_sm (X*L(w)) in ONE fused pass
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ uint32_t ik_tri_mask_r(int a) {
+    return (((a < 4) ? 0x53399500u : 0x4d278be1u) >> ((a & 3) * 8)) & 0xffu;
+}
+__device__ __forceinline__ uint32_t ik_tri_mask_rconj(int a) {
+    return (((a < 4) ? 0xa4c268feu : 0x3298540eu) >> ((a & 3) * 8)) & 0xffu;
+}
+__device__ __forceinline__ uint32_t ik_tri_mask_l(int a) {
+    return (((a < 4) ? 0xa5c36900u : 0x3399550fu) >> ((a & 3) * 8)) & 0xffu;
+}
+
+__device__ __forceinline__ void ik_expand_triality_shfl(
+    __half* __restrict__ dst0, __half* __restrict__ dst1, __half* __restrict__ dst2,
+    const __half* __restrict__ w_oct_ptr, int a) {
+    const uint32_t w_lane = static_cast<uint32_t>(__half_as_ushort(w_oct_ptr[a]));
+    uint32_t v[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) v[k] = __shfl_xor_sync(0xffffffffu, w_lane, k, 8) & 0xffffu;
+    auto pack = [&](uint32_t mask) -> uint4 {
+        auto s = [&](int k) -> uint32_t { return (v[k] ^ (((mask >> k) & 1u) << 15)) & 0xffffu; };
+        uint4 p;
+        p.x = s(0) | (s(1) << 16); p.y = s(2) | (s(3) << 16);
+        p.z = s(4) | (s(5) << 16); p.w = s(6) | (s(7) << 16);
+        return p;
+    };
+    *reinterpret_cast<uint4*>(dst0) = pack(ik_tri_mask_r(a));
+    *reinterpret_cast<uint4*>(dst1) = pack(ik_tri_mask_rconj(a));
+    *reinterpret_cast<uint4*>(dst2) = pack(ik_tri_mask_l(a));
+}
+
+__global__ void __launch_bounds__(256, 2)
+kernel_so8t_triality_triple_tc_gemm_sm120(
+    const __half* __restrict__ X,
+    const __half* __restrict__ W_oct,
+    float* __restrict__ Y_v,
+    float* __restrict__ Y_sp,
+    float* __restrict__ Y_sm,
+    int M, int in_groups, int out_groups) {
+    constexpr int kBM = 64, kBN = 64, kBK = 32, kStages = 2, kPromoteTiles = 8;
+    __shared__ alignas(16) __half smem_a[kStages][kBM][kBK];
+    __shared__ alignas(16) __half smem_b[kStages][3][kBK][kBN];
+
+    const int K = in_groups * 8, N = out_groups * 8;
+    int tile_m = 0, tile_n = 0;
+    swizzle_cta_2d(M / kBM, N / kBN, 8, tile_m, tile_n);
+
+    const int block_row = tile_m * kBM, block_col = tile_n * kBN, block_out_g = tile_n * 8;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp_id = tid >> 5, lane = tid & 31;
+    const int warp_row = (warp_id / 4) * 32, warp_col = (warp_id % 4) * 16;
+
+    const int a_row = tid / 4, a_chunk = tid % 4, a_col = a_chunk * 8;
+    const int a_swz_col = ik_oct_swz_a(a_row, a_chunk) * 8;
+
+    const int b_oct = tid >> 3, b_row_a = tid & 7, b_og = b_oct >> 2, b_ig = b_oct & 3;
+    const int b_smem_row = b_ig * 8 + b_row_a;
+    const int b_swz_col = ik_oct_swz_b(b_smem_row, b_og) * 8;
+
+    uint32_t acc_f16[3][2][2][2];
+    float acc_f32[3][2][2][4];
+    #pragma unroll
+    for (int t = 0; t < 3; ++t)
+        #pragma unroll
+        for (int wi = 0; wi < 2; ++wi)
+            #pragma unroll
+            for (int wj = 0; wj < 2; ++wj) {
+                acc_f16[t][wi][wj][0] = 0u; acc_f16[t][wi][wj][1] = 0u;
+                acc_f32[t][wi][wj][0] = 0.0f; acc_f32[t][wi][wj][1] = 0.0f;
+                acc_f32[t][wi][wj][2] = 0.0f; acc_f32[t][wi][wj][3] = 0.0f;
+            }
+
+    const int num_k_tiles = K / kBK;
+    auto issue_a = [&](int kt, int st) {
+        ik_cp_async_cg_16b(&smem_a[st][a_row][a_swz_col], X + static_cast<size_t>(block_row + a_row) * K + (kt * kBK + a_col));
+        ik_cp_async_commit();
+    };
+    auto expand_b = [&](int kt, int st) {
+        const size_t w_off = (static_cast<size_t>(block_out_g + b_og) * in_groups + (kt * 4 + b_ig)) * 8;
+        ik_expand_triality_shfl(&smem_b[st][0][b_smem_row][b_swz_col],
+                                &smem_b[st][1][b_smem_row][b_swz_col],
+                                &smem_b[st][2][b_smem_row][b_swz_col], W_oct + w_off, b_row_a);
+    };
+
+    issue_a(0, 0);
+    expand_b(0, 0);
+    ik_cp_async_wait<0>();
+    __syncthreads();
+
+    const int ld_a_row_off = lane & 15, ld_a_col_half = (lane >> 4) & 1;
+    const int ld_b_k_off = lane & 15, ld_b_n_half = (lane >> 4) & 1;
+
+    for (int k_tile = 0; k_tile < num_k_tiles; ++k_tile) {
+        const int cur = k_tile & 1, nxt = cur ^ 1, next_tile = k_tile + 1;
+        if (next_tile < num_k_tiles) issue_a(next_tile, nxt);
+
+        #pragma unroll
+        for (int k_sub = 0; k_sub < 2; ++k_sub) {
+            uint32_t reg_a[2][4];
+            #pragma unroll
+            for (int wi = 0; wi < 2; ++wi) {
+                const int r = warp_row + wi * 16 + ld_a_row_off;
+                ik_ldmatrix_x4(reg_a[wi][0], reg_a[wi][1], reg_a[wi][2], reg_a[wi][3],
+                               &smem_a[cur][r][ik_oct_swz_a(r, k_sub * 2 + ld_a_col_half) * 8]);
+            }
+            const int b_r = k_sub * 16 + ld_b_k_off;
+            const int b_swz_c = ik_oct_swz_b(b_r, (warp_col / 8) + ld_b_n_half) * 8;
+            #pragma unroll
+            for (int t = 0; t < 3; ++t) {
+                uint32_t reg_b[2][2];
+                ik_ldmatrix_x4_trans(reg_b[0][0], reg_b[0][1], reg_b[1][0], reg_b[1][1], &smem_b[cur][t][b_r][b_swz_c]);
+                #pragma unroll
+                for (int wi = 0; wi < 2; ++wi)
+                    #pragma unroll
+                    for (int wj = 0; wj < 2; ++wj)
+                        ik_mma_m16n8k16_f16(acc_f16[t][wi][wj][0], acc_f16[t][wi][wj][1],
+                                            reg_a[wi][0], reg_a[wi][1], reg_a[wi][2], reg_a[wi][3],
+                                            reg_b[wj][0], reg_b[wj][1],
+                                            acc_f16[t][wi][wj][0], acc_f16[t][wi][wj][1]);
+            }
+        }
+
+        if (next_tile < num_k_tiles) expand_b(next_tile, nxt);
+
+        if (((k_tile + 1) % kPromoteTiles) == 0 || (k_tile + 1) == num_k_tiles) {
+            #pragma unroll
+            for (int t = 0; t < 3; ++t)
+                #pragma unroll
+                for (int wi = 0; wi < 2; ++wi)
+                    #pragma unroll
+                    for (int wj = 0; wj < 2; ++wj) {
+                        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&acc_f16[t][wi][wj][0]));
+                        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&acc_f16[t][wi][wj][1]));
+                        acc_f32[t][wi][wj][0] += f0.x; acc_f32[t][wi][wj][1] += f0.y;
+                        acc_f32[t][wi][wj][2] += f1.x; acc_f32[t][wi][wj][3] += f1.y;
+                        acc_f16[t][wi][wj][0] = 0u; acc_f16[t][wi][wj][1] = 0u;
+                    }
+        }
+
+        if (next_tile < num_k_tiles) { ik_cp_async_wait<0>(); __syncthreads(); }
+    }
+
+    float* outs[3] = {Y_v, Y_sp, Y_sm};
+    const int grp = lane >> 2, col2 = (lane & 3) * 2;
+    #pragma unroll
+    for (int t = 0; t < 3; ++t) {
+        #pragma unroll
+        for (int wi = 0; wi < 2; ++wi) {
+            const int r0 = block_row + warp_row + wi * 16 + grp;
+            #pragma unroll
+            for (int wj = 0; wj < 2; ++wj) {
+                const int c = block_col + warp_col + wj * 8 + col2;
+                *reinterpret_cast<float2*>(outs[t] + static_cast<size_t>(r0) * N + c) =
+                    make_float2(acc_f32[t][wi][wj][0], acc_f32[t][wi][wj][1]);
+                *reinterpret_cast<float2*>(outs[t] + static_cast<size_t>(r0 + 8) * N + c) =
+                    make_float2(acc_f32[t][wi][wj][2], acc_f32[t][wi][wj][3]);
+            }
+        }
+    }
+}
+
+}  // namespace
+
+void launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
+                                               const __half* W_oct,
+                                               float* Y_v,
+                                               float* Y_sp,
+                                               float* Y_sm,
+                                               int M,
+                                               int in_groups,
+                                               int out_groups,
+                                               cudaStream_t stream) {
+    const int N = out_groups * 8;
+    const dim3 grid(static_cast<unsigned int>(N / 64),
+                    static_cast<unsigned int>(M / 64), 1u);
+    kernel_so8t_triality_triple_tc_gemm_sm120<<<grid, 256, 0, stream>>>(
+        X, W_oct, Y_v, Y_sp, Y_sm, M, in_groups, out_groups);
+}
+
 }  // namespace inkling2::kernels

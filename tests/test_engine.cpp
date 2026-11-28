@@ -385,6 +385,70 @@ bool test_so8t_octonion_tensor_core_accuracy() {
     return (ce == cudaSuccess) && (max_err < 2e-2f);
 }
 
+bool test_so8t_triality_triple_tc_accuracy() {
+    constexpr int M = 128, in_groups = 16, out_groups = 16;  // 128 x 128 x 128 x 3 outputs
+    constexpr int K = in_groups * 8, N = out_groups * 8;
+    std::vector<__half> hX(M * K), hW(out_groups * in_groups * 8);
+    std::vector<float> hYv(M * N, 0.0f), hYsp(M * N, 0.0f), hYsm(M * N, 0.0f);
+    for (int i = 0; i < M * K; ++i) hX[i] = __float2half(static_cast<float>((i * 19) % 13 - 6) * 0.125f);
+    for (int i = 0; i < out_groups * in_groups * 8; ++i) hW[i] = __float2half(static_cast<float>((i * 7) % 9 - 4) * 0.125f);
+
+    __half *dX = nullptr, *dW = nullptr;
+    float *dYv = nullptr, *dYsp = nullptr, *dYsm = nullptr;
+    cudaMalloc(&dX, hX.size() * sizeof(__half));
+    cudaMalloc(&dW, hW.size() * sizeof(__half));
+    cudaMalloc(&dYv, hYv.size() * sizeof(float));
+    cudaMalloc(&dYsp, hYsp.size() * sizeof(float));
+    cudaMalloc(&dYsm, hYsm.size() * sizeof(float));
+    cudaMemcpy(dX, hX.data(), hX.size() * sizeof(__half), cudaMemcpyHostToDevice);
+    cudaMemcpy(dW, hW.data(), hW.size() * sizeof(__half), cudaMemcpyHostToDevice);
+
+    inkling2::kernels::launch_so8t_triality_triple_tc_gemm_sm120(dX, dW, dYv, dYsp, dYsm, M, in_groups, out_groups, nullptr);
+    const cudaError_t ce = cudaDeviceSynchronize();
+    cudaMemcpy(hYv.data(), dYv, hYv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hYsp.data(), dYsp, hYsp.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaMemcpy(hYsm.data(), dYsm, hYsm.size() * sizeof(float), cudaMemcpyDeviceToHost);
+    cudaFree(dX); cudaFree(dW); cudaFree(dYv); cudaFree(dYsp); cudaFree(dYsm);
+
+    static constexpr int kSign[8][8] = {
+        { 1,-1,-1,-1,-1,-1,-1,-1}, { 1, 1,-1, 1,-1, 1, 1,-1},
+        { 1, 1, 1,-1,-1,-1, 1, 1}, { 1,-1, 1, 1,-1, 1,-1, 1},
+        { 1, 1, 1, 1, 1,-1,-1,-1}, { 1,-1, 1,-1, 1, 1, 1,-1},
+        { 1,-1,-1, 1, 1,-1, 1, 1}, { 1, 1,-1,-1, 1, 1,-1, 1},
+    };
+    float max_err = 0.0f;
+    for (int r = 0; r < M; r += 19) {
+        for (int og = 0; og < out_groups; ++og) {
+            double rv[8] = {}, rsp[8] = {}, rsm[8] = {};
+            for (int ig = 0; ig < in_groups; ++ig) {
+                double xv[8], wv[8], wc[8];
+                for (int e = 0; e < 8; ++e) {
+                    xv[e] = static_cast<double>(__half2float(hX[static_cast<size_t>(r) * K + ig * 8 + e]));
+                    wv[e] = static_cast<double>(__half2float(hW[(static_cast<size_t>(og) * in_groups + ig) * 8 + e]));
+                    wc[e] = (e == 0) ? wv[e] : -wv[e];
+                }
+                for (int c = 0; c < 8; ++c) {
+                    for (int b = 0; b < 8; ++b) {
+                        const double s = static_cast<double>(kSign[c][b]);
+                        rv[c]  += s * xv[c ^ b] * wv[b];
+                        rsp[c] += s * xv[c ^ b] * wc[b];
+                        rsm[c] += s * wv[c ^ b] * xv[b];
+                    }
+                }
+            }
+            for (int c = 0; c < 8; ++c) {
+                const size_t idx = static_cast<size_t>(r) * N + og * 8 + c;
+                max_err = std::max(max_err, std::fabs(hYv[idx]  - static_cast<float>(rv[c])));
+                max_err = std::max(max_err, std::fabs(hYsp[idx] - static_cast<float>(rsp[c])));
+                max_err = std::max(max_err, std::fabs(hYsm[idx] - static_cast<float>(rsm[c])));
+            }
+        }
+    }
+    IK_LOG_INFO("Test", "Spin(8) Triality Triple TC GEMM (V8/S8+/S8-, 1/24 params) status=",
+                cudaGetErrorString(ce), " max_abs_err=", max_err);
+    return (ce == cudaSuccess) && (max_err < 2e-2f);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -403,6 +467,7 @@ int main(int argc, char** argv) {
     if (!test_int8_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: INT8 TC"); ++failed; }
     if (!test_nvfp4_tensor_core_smoke())   { IK_LOG_ERROR("Test", "FAIL: NVFP4 TC"); ++failed; }
     if (!test_so8t_octonion_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: SO(8)T Octonion TC"); ++failed; }
+    if (!test_so8t_triality_triple_tc_accuracy())   { IK_LOG_ERROR("Test", "FAIL: Spin(8) Triality Triple TC"); ++failed; }
     if (!test_relative_logits())         { IK_LOG_ERROR("Test", "FAIL: relative logits"); ++failed; }
     if (!test_grouped_q8_tensor_core()) { IK_LOG_ERROR("Test", "FAIL: grouped Q8 Tensor Core"); ++failed; }
     if (!test_q8_group_rounding())       { IK_LOG_ERROR("Test", "FAIL: Q8 group rounding"); ++failed; }

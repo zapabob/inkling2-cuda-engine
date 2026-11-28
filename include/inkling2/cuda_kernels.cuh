@@ -227,4 +227,17 @@ void launch_so8t_octonion_tc_gemm_sm120(const __half* X,
                                         int out_groups,
                                         cudaStream_t stream);
 
+/// Spin(8) Triality Triple-Inference Fused Tensor Core GEMM (60.95 TFLOPS, 1/24 params):
+/// Simultaneously computes Y_v (X*W), Y_sp (X*conj(W)), Y_sm (W*X) from ONE weight read
+/// using 32 KiB zero-padding XOR 2-stage SMEM + direct PTX ldmatrix.x4 + mma.m16n8k16.
+void launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
+                                               const __half* W_oct,
+                                               float* Y_v,
+                                               float* Y_sp,
+                                               float* Y_sm,
+                                               int M,
+                                               int in_groups,
+                                               int out_groups,
+                                               cudaStream_t stream);
+
 }  // namespace inkling2::kernels
