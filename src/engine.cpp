@@ -82,6 +82,8 @@ void Inkling2Engine::unload() noexcept {
         if (graph.executable) cudaGraphExecDestroy(graph.executable);
     projection_graphs_.clear();
     projection_stats_ = {};
+    ampere_head_.reset();
+    head_bytes_ = head_offset_ = 0;
     cuda_free_null(d_q8_codes_);
     cuda_free_null(d_q8_scales_);
     expert_cache_.shutdown();
@@ -138,7 +140,10 @@ const uint8_t* Inkling2Engine::trunk_ptr(const std::string& name) const noexcept
     const TrunkTensorDesc* td = file_.find_trunk_tensor(name);
     if (td == nullptr || d_trunk_slab_ == nullptr || td->offset_in_sec0 > trunk_slab_bytes_ ||
         td->bytes > trunk_slab_bytes_ - td->offset_in_sec0) return nullptr;
-    return d_trunk_slab_ + td->offset_in_sec0;
+    size_t offset = static_cast<size_t>(td->offset_in_sec0);
+    if (head_bytes_ && offset < head_offset_ + head_bytes_ && offset + td->bytes > head_offset_) return nullptr;
+    if (head_bytes_ && offset >= head_offset_ + head_bytes_) offset -= head_bytes_;
+    return d_trunk_slab_ + offset;
 }
 
 bool Inkling2Engine::load(const EngineOptions& opts) {
@@ -199,9 +204,27 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
 
     // 1. Load Section 0 (trunk tensors) into contiguous VRAM slab via Direct NVMe + Pinned DMA.
     trunk_slab_bytes_ = static_cast<size_t>(file_.sec0_size());
-    IK_LOG_INFO("Engine", "Allocating VRAM trunk slab: ", (trunk_slab_bytes_ / (1024.0 * 1024.0)), " MiB");
-    if (cudaMalloc(&d_trunk_slab_, trunk_slab_bytes_) != cudaSuccess) {
-        IK_LOG_ERROR("Engine", "cudaMalloc failed for trunk slab (", trunk_slab_bytes_, " bytes)");
+    const auto* head = file_.find_trunk_tensor("model.llm.unembed.weight");
+    if (file_.layout() == StrataLayout::Page16K && cfg.build_tier == "SQ-20" && head &&
+        head->format == QuantFormat::BF16 && cfg.vocab_size > 0 &&
+        head->shape == std::vector<int64_t>{cfg.vocab_size, cfg.hidden_size} &&
+        head->bytes == static_cast<uint64_t>(cfg.vocab_size) * cfg.hidden_size * 2 &&
+        head->bytes % 256 == 0 &&
+        head->offset_in_sec0 <= trunk_slab_bytes_ && head->bytes <= trunk_slab_bytes_ - head->offset_in_sec0) {
+        const bool exclusive = std::none_of(file_.trunk_tensors().begin(), file_.trunk_tensors().end(),
+            [&](const TrunkTensorDesc& t) {
+                return &t != head && t.offset_in_sec0 < head->offset_in_sec0 + head->bytes &&
+                       (t.offset_in_sec0 >= head->offset_in_sec0 || t.bytes > head->offset_in_sec0 - t.offset_in_sec0);
+            });
+        if (exclusive && ampere_head_.prepare(cfg.vocab_size, cfg.hidden_size)) {
+            head_offset_ = static_cast<size_t>(head->offset_in_sec0);
+            head_bytes_ = static_cast<size_t>(head->bytes);
+        }
+    }
+    const size_t primary_trunk_bytes = trunk_slab_bytes_ - head_bytes_;
+    IK_LOG_INFO("Engine", "Allocating VRAM trunk slab: ", (primary_trunk_bytes / (1024.0 * 1024.0)), " MiB");
+    if (cudaMalloc(&d_trunk_slab_, primary_trunk_bytes) != cudaSuccess) {
+        IK_LOG_ERROR("Engine", "cudaMalloc failed for trunk slab (", primary_trunk_bytes, " bytes)");
         unload();
         return false;
     }
@@ -214,6 +237,8 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     }
 
     const uint64_t sec0_off = file_.sec0_file_offset();
+    // Disk reads stay sector-aligned. A tensor can start in the middle of a sector.
+    const size_t head_end = head_offset_ + head_bytes_;
     for (size_t done = 0; done < trunk_slab_bytes_; done += kChunk) {
         const size_t n = std::min(kChunk, trunk_slab_bytes_ - done);
         const size_t n_aligned = (n + 4095ULL) & ~4095ULL;
@@ -225,12 +250,23 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
                 return false;
             }
         }
-        const auto copy = cudaMemcpyAsync(d_trunk_slab_ + done, h_bounce, n,
-                                          cudaMemcpyHostToDevice, compute_stream_);
+        const auto* src = static_cast<const uint8_t*>(h_bounce);
+        const size_t end = done + n;
+        const size_t split_begin = std::clamp(head_offset_, done, end);
+        const size_t split_end = std::clamp(head_end, done, end);
+        bool copied = true;
+        if (done < split_begin)
+            copied = cudaMemcpyAsync(d_trunk_slab_ + done, src, split_begin - done,
+                                     cudaMemcpyHostToDevice, compute_stream_) == cudaSuccess;
+        if (copied && split_begin < split_end)
+            copied = ampere_head_.upload(split_begin - head_offset_, src + (split_begin - done),
+                                         split_end - split_begin);
+        if (copied && split_end < end)
+            copied = cudaMemcpyAsync(d_trunk_slab_ + (split_end - head_bytes_), src + (split_end - done),
+                                     end - split_end, cudaMemcpyHostToDevice, compute_stream_) == cudaSuccess;
         const auto complete = cudaStreamSynchronize(compute_stream_);
-        if (copy != cudaSuccess || complete != cudaSuccess) {
-            IK_LOG_ERROR("Engine", "CUDA trunk upload failed: ",
-                         cudaGetErrorString(copy != cudaSuccess ? copy : complete));
+        if (!copied || complete != cudaSuccess) {
+            IK_LOG_ERROR("Engine", "Trunk upload failed at section offset ", done);
             OsRuntime::free_pinned_aligned(h_bounce);
             unload();
             return false;
@@ -344,7 +380,7 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
         d_unembed_ = trunk_ptr("model.llm.unembed.weight");
         unembed_fmt_ = un->format;
     }
-    if (!d_embed_ || !d_embed_norm_ || !d_final_norm_ || !d_final_query_ || !d_unembed_ ||
+    if (!d_embed_ || !d_embed_norm_ || !d_final_norm_ || !d_final_query_ || (!d_unembed_ && !ampere_head_.active()) ||
         (unembed_fmt_ != QuantFormat::S6_K && unembed_fmt_ != QuantFormat::BF16) || (cfg.loop_num_passes > 1 && (!d_cross_queries_ || !d_cross_kv_queries_))) {
         IK_LOG_ERROR("Engine", "Incomplete model embedding, output or loop weights");
         unload();
@@ -765,7 +801,9 @@ bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
     }
     kernels::launch_rmsnorm(d_sub_input_, reinterpret_cast<const float*>(d_final_norm_), d_norm_, D,
                             cfg.rms_norm_eps, compute_stream_);
-    if (unembed_fmt_ == QuantFormat::BF16) {
+    if (ampere_head_.active()) {
+        if (!ampere_head_.project(d_norm_, d_logits_, compute_stream_)) return false;
+    } else if (unembed_fmt_ == QuantFormat::BF16) {
         kernels::launch_gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(d_unembed_), d_norm_, d_logits_,
                                   cfg.vocab_size, D, compute_stream_);
     } else {

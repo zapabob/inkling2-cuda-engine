@@ -137,6 +137,7 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
                 " output=", generated.size(), " decode_s=", seconds(end-decode_start),
                 " origin_bytes=", after.nvme_bytes_read-before.nvme_bytes_read,
                 " origin_wait_s=", static_cast<double>(after.origin_wait_ns-before.origin_wait_ns)*1e-9,
+                " resident_fills=", after.resident_fills-before.resident_fills,
                 " vram_hits=", after.vram_hits-before.vram_hits,
                 " ram_hits=", after.ram_dma_hits-before.ram_dma_hits,
                 " origin_hits=", after.nvme_hits-before.nvme_hits,

@@ -31,6 +31,7 @@ struct TieredCacheStats {
     uint64_t dma_bytes_transferred = 0;
     uint64_t nvme_bytes_read = 0;
     uint64_t origin_wait_ns = 0;
+    uint64_t resident_fills = 0;
 };
 
 /// 3-Tier (VRAM -> Pinned Host RAM -> Direct NVMe) MoE Expert Cache for SC117 SQ-10 / SQ-15 / SQ-20.
@@ -92,6 +93,9 @@ private:
     cudaStream_t dma_stream_ = nullptr;
     cudaEvent_t dma_done_ev_ = nullptr;
 
+    // Empty for eager models. A reserved slot becomes readable after its first successful fill.
+    std::vector<uint8_t> filled_;
+    bool fill_resident(int layer, const int* ids, int count, int buf, bool& queued_dma);
     std::vector<SlotMeta> slots_;
     TieredCacheStats stats_{};
 };

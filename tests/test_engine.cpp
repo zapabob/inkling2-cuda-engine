@@ -1,3 +1,5 @@
+#include "inkling2/ampere_head.hpp"
+#include "../third_party/rtx3080/cuda_runtime_utils.hpp"
 #include <limits>
 #include "inkling2/lora_adapter.hpp"
 #include "inkling2/cuda_kernels.cuh"
@@ -709,7 +711,45 @@ bool test_strata_header_layouts() {
     return true;
 }
 
+static int test_ampere_vocabulary() {
+    inkling2::OsRuntime os;
+    if (!os.initialize()) return 1;
+    int primary = -1, count = 0;
+    if (cudaGetDevice(&primary) != cudaSuccess || cudaGetDeviceCount(&count) != cudaSuccess) return 1;
+    bool available = false;
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) return 1;
+        if (i != primary && prop.major == 8 && prop.minor == 6) available = true;
+    }
+    if (!available) return 77;
+    constexpr int rows = 67, width = 256;
+    std::vector<__nv_bfloat16> weights(rows * width);
+    std::vector<float> input(width), expected(rows), actual(rows);
+    for (int i = 0; i < width; ++i) input[i] = float(i % 7 - 3);
+    for (int row = 0; row < rows; ++row) {
+        for (int col = 0; col < width; ++col) {
+            const float value = float((row * 11 + col) % 13 - 6);
+            weights[row * width + col] = __float2bfloat16(value);
+            expected[row] += value * input[col];
+        }
+    }
+    inkling2::AmpereHead head;
+    if (!head.prepare(rows, width)) return 1;
+    const size_t bytes = weights.size() * sizeof(weights[0]);
+    if (!head.upload(0, weights.data(), bytes) || head.upload(bytes, weights.data(), 2)) return 1;
+    rtx3080::DeviceBuffer<float> x(width), y(rows);
+    rtx3080::CudaStream stream;
+    x.copy_from_host(input.data(), width, stream.get());
+    if (!head.project(x.data(), y.data(), stream.get())) return 1;
+    y.copy_to_host(actual.data(), rows, stream.get());
+    if (cudaStreamSynchronize(stream.get()) != cudaSuccess || actual != expected) return 1;
+    head.reset();
+    int after = -1;
+    return cudaGetDevice(&after) == cudaSuccess && after == primary ? 0 : 1;
+}
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--ampere-head") return test_ampere_vocabulary();
     if (argc == 3 && std::string_view(argv[1]) == "--sq10-directory") {
         return test_sq10_expert_directory(argv[2]) ? 0 : 1;
     }

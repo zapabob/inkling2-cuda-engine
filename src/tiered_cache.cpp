@@ -51,6 +51,7 @@ void TieredExpertCache::shutdown() noexcept {
     cached_origin_.close();
 #endif
     slots_.clear();
+    filled_.clear();
 }
 
 bool TieredExpertCache::initialize(const StrataFile& file,
@@ -195,6 +196,13 @@ bool TieredExpertCache::initialize(const StrataFile& file,
                 " GiB across ", ram_chunks_.size(), " chunks), "
                 "DirectNVMe=", stats_.nvme_experts, " experts");
 
+    const char* eager = std::getenv("INKLING2_SQV2_20_EAGER_PRELOAD");
+    if (file.layout() == StrataLayout::Page16K && file.config().build_tier == "SQ-20" &&
+        !(eager && std::string_view(eager) == "1")) {
+        filled_.assign(n_exp, 0);
+        IK_LOG_INFO("TieredCache", "Reserved expert slots; populating directly from the model on first route");
+        return true;
+    }
     const uint64_t sec3_base = file.sec3_file_offset();
 
     // Placement follows model priority. Preload the selected bodies in physical file order.
@@ -283,6 +291,55 @@ bool TieredExpertCache::initialize(const StrataFile& file,
     return true;
 }
 
+bool TieredExpertCache::fill_resident(int layer, const int* ids, int count, int buf, bool& queued_dma) {
+    if (filled_.empty()) return true;
+    const auto& table = file_->expert_table();
+    const size_t layer_base = static_cast<size_t>(layer) * file_->config().n_routed_experts;
+    std::array<int, kMaxTopK> pending{};
+    int n = 0;
+    for (int i = 0; i < count; ++i) {
+        const size_t idx = layer_base + ids[i];
+        if (!filled_[idx] && slots_[idx].tier != ExpertTier::Nvme &&
+            std::none_of(pending.begin(), pending.begin() + n, [&](int j) { return ids[j] == ids[i]; }))
+            pending[n++] = i;
+    }
+    if (!n) return true;
+    std::sort(pending.begin(), pending.begin() + n, [&](int a, int b) {
+        return table[layer_base + ids[a]].offset_in_sec3 < table[layer_base + ids[b]].offset_in_sec3;
+    });
+    std::vector<DirectNvmeReader::ReadReq> reads;
+    reads.reserve(n);
+    for (int j = 0; j < n; ++j) {
+        const int i = pending[j];
+        const size_t idx = layer_base + ids[i];
+        const auto& slot = slots_[idx];
+        uint8_t* destination = slot.tier == ExpertTier::Vram ?
+            h_stage_[buf] + static_cast<size_t>(i) * stage_stride_ : ram_chunks_[slot.chunk_idx] + slot.slab_offset;
+        reads.push_back({file_->sec3_file_offset() + table[idx].offset_in_sec3, destination, slot.bytes});
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if (!file_->reader().read_batch_async(reads)) {
+        IK_LOG_ERROR("TieredCache", "First-use expert read failed for layer ", layer);
+        return false;
+    }
+    stats_.origin_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    for (int j = 0; j < n; ++j) {
+        const size_t idx = layer_base + ids[pending[j]];
+        const auto& slot = slots_[idx];
+        if (slot.tier == ExpertTier::Vram) {
+            if (cudaMemcpyAsync(vram_chunks_[slot.chunk_idx] + slot.slab_offset, reads[j].dst_aligned,
+                                slot.bytes, cudaMemcpyHostToDevice, dma_stream_) != cudaSuccess) return false;
+            stats_.dma_bytes_transferred += slot.bytes;
+            queued_dma = true;
+        }
+        filled_[idx] = 1;
+        ++stats_.resident_fills;
+        stats_.nvme_bytes_read += slot.bytes;
+    }
+    return true;
+}
+
 bool TieredExpertCache::acquire_experts(int layer,
                                         const int* expert_ids,
                                         int k,
@@ -299,6 +356,9 @@ bool TieredExpertCache::acquire_experts(int layer,
     std::vector<DirectNvmeReader::ReadReq> nvme_reqs;
     std::vector<int> nvme_slots;
     bool need_dma_sync = false;
+    if (k < 1 || k > kMaxTopK || layer < 0 || layer >= file_->config().num_hidden_layers ||
+        std::any_of(expert_ids, expert_ids + k, [&](int id) { return id < 0 || id >= n_exp_layer; })) return false;
+    if (!fill_resident(layer, expert_ids, k, buf, need_dma_sync)) return false;
 
     for (int i = 0; i < k; ++i) {
         const size_t idx = static_cast<size_t>(layer) * static_cast<size_t>(n_exp_layer) +

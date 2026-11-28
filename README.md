@@ -4,6 +4,22 @@ A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 an
 
 [Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.4.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.4.0)
 
+## Windows CHiPS cold start on two GPUs
+
+This development build uses the RTX 5060 Ti for the transformer and can place the 883.4 MiB BF16 vocabulary projection on an RTX 3080. On this Windows host the GPUs exchange activations and logits through pinned host memory. Expert weights stay in their original Strata format and are read the first time the router selects them.
+
+| Time in seconds | Previous local build | Dual GPU and first-use expert loading |
+| --- | ---: | ---: |
+| Process launch to ready | 128.23 | 21.22 |
+| Process launch to the first correct answer | 146.26 | 122.17 |
+| Same question again in the resident process | 17.68 | 17.59 |
+
+These are medians of two runs per build in the same Windows boot without another inference worker. The test used the same SATA SSD, CHiPS weights, 4,096 context, 29 input token IDs, eight-token output limit, CUDA Graph and BF16 Tensor Core settings, and expert-memory caps. The prompt was *What is 2 + 2? Reply only with the digit.* Both builds returned **4**. Each cold run started a new engine process with empty GPU and expert caches. The Windows file cache was left in its normal state.
+
+First-use loading read 1,690 of 3,072 experts for this prompt, about 8.01 GiB. Some of the old startup wait moves into the first request. The first response took 103.47–140.87 seconds on the new build and 143.68–148.84 seconds on the previous build. A single control run with the new loader and the companion disabled reached ready in 18.37 seconds and returned the first answer in 96.55 seconds. The main startup saving comes from changing when experts are read. The companion moves 883.4 MiB of weights off the primary GPU.
+
+Through the installed Windows desktop at 131,072 context, one cold run per build took 93.71 s and 22.42 s respectively to become ready. The same question returned **4** with a stop token in 121.11 s and 82.25 s respectively, measured from the HTTP request. Both requests contained 29 prompt tokens.
+
 ## Run a model
 
 Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zstandard DLLs alongside the executable. Supply an original SC117 model locally. The desktop includes the tokenizer and formats requests using the model's own conversation template.
@@ -29,6 +45,8 @@ The resident Windows desktop gives SQ-15 expert cache limits of 6,144 MiB VRAM a
 | `INKLING2_SQ15_CACHED_READS` | Set to `1` for Windows file-cache reads of nonresident SQ-15 experts, or `0` for direct reads. |
 | `INKLING2_EXPERT_NVME_DIR`, `INKLING2_EXPERT_SATA_DIR`, `INKLING2_EXPERT_USB_DIR` | Existing writable directories for temporary cold-expert caches. Each can hold up to 256 MiB and retains 2 GiB free. |
 | `INKLING2_CUDA_GRAPHS`, `INKLING2_Q8_TENSOR_CORES` | Set to `1` to enable optional attention projection graphs or grouped Q8 Tensor Core decoding. Both default off. |
+| `INKLING2_AMPERE_HEAD` | A compatible RTX 3080-class companion GPU can run the BF16 vocabulary projection for CHiPS while Blackwell runs the transformer. Set to `0` to use only Blackwell. Device discovery uses compute capability and free memory. |
+| `INKLING2_SQV2_20_EAGER_PRELOAD` | CHiPS reserves its expert storage at startup and reads each resident expert on its first route. Set to `1` to load all resident experts before reporting ready. First requests to new experts include their disk-read cost. Request logs include these bytes, wait time and the number of first fills. |
 | `INKLING2_SQV2_20_EXPERT_VRAM_MIB`, `INKLING2_SQV2_20_EXPERT_RAM_MIB` | Cap expert storage for 16 KiB SQ-20 models. The engine checks available GPU and host memory after allocating the trunk and KV cache. |
 | `INKLING2_SQV2_20_CUDA_GRAPHS`, `INKLING2_SQV2_20_BF16_TENSOR_CORES` | Set either to `1` to replay attention projection graphs or run BF16 attention projections on Tensor Cores. BF16 activations use high and residual components with FP32 accumulation. The standalone engine defaults to off. |
 | `INKLING2_SQV2_20_CACHED_READS` | Set to `1` on Windows to allow the file cache to serve experts that exceed both memory tiers. |
@@ -65,3 +83,5 @@ ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
 CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.4.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
+
+The companion uses the MIT-licensed CUDA device-buffer and stream helpers and warp reduction from [rtx3080-cuda135-kernels](https://github.com/zapabob/rtx3080-cuda135-kernels/tree/13c077106166a89f92adc3a19916a05bb6579c97). The BF16 projection reads the original CHiPS weights. Pinned host buffers transfer activations and logits on systems without peer access.

@@ -41,13 +41,28 @@ set(core_sources
     src/cuda_kernels.cu
     src/engine.cpp
 )
+# Only the companion vocabulary kernel runs on sm_86. Keep the primary sm_120a ISA isolated.
+add_library(inkling2_ampere STATIC src/ampere_head.cu)
+set_target_properties(inkling2_ampere PROPERTIES CUDA_ARCHITECTURES 86-real)
+target_compile_options(inkling2_ampere PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
+if(MSVC)
+    target_compile_options(inkling2_ampere PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8,/EHsc>")
+endif()
+target_include_directories(inkling2_ampere PRIVATE include)
+target_link_libraries(inkling2_ampere PUBLIC CUDA::cudart)
 add_library(inkling2_core STATIC ${core_sources})
 
 if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
     # Localised MSVC /showIncludes output can leave Ninja with an empty dependency set.
     file(GLOB public_headers CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/include/inkling2/*.hpp"
                                                "${CMAKE_CURRENT_SOURCE_DIR}/include/inkling2/*.cuh")
-    set_property(SOURCE ${core_sources} src/main.cpp tests/test_engine.cpp APPEND
+    set_property(SOURCE src/ampere_head.cu tests/test_engine.cpp APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rtx3080/cuda_runtime_utils.hpp")
+    set_property(SOURCE src/ampere_head.cu APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rtx3080/warp_sum.cuh")
+    set_property(SOURCE ${os_runtime} APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/src/primary_cuda_device.hpp")
+    set_property(SOURCE ${core_sources} src/ampere_head.cu src/main.cpp tests/test_engine.cpp APPEND
                  PROPERTY OBJECT_DEPENDS "${public_headers}")
 endif()
 
@@ -59,6 +74,7 @@ target_include_directories(inkling2_core PUBLIC
 
 target_link_libraries(inkling2_core PUBLIC
     CUDA::cudart
+    inkling2_ampere
     ${os_libraries}
 )
 
@@ -92,6 +108,8 @@ target_link_libraries(inkling2-tests PRIVATE inkling2_core)
 target_compile_options(inkling2-tests PRIVATE ${host_options})
 enable_testing()
 add_test(NAME inkling2_cuda_sm120a COMMAND inkling2-tests)
+add_test(NAME inkling2_companion_sm86 COMMAND inkling2-tests --ampere-head)
+set_tests_properties(inkling2_companion_sm86 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "INKLING2_AMPERE_HEAD=1")
 set(INKLING2_RELEASE_MODEL "" CACHE FILEPATH "Original SQ-10 fixture for the GPU release suite")
 if(INKLING2_RELEASE_MODEL)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)

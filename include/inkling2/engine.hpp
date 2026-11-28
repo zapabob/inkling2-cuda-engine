@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inkling2/ampere_head.hpp"
 #include "inkling2/lora_adapter.hpp"
 #include "inkling2/os_runtime.hpp"
 #include "inkling2/strata_format.hpp"
@@ -117,6 +118,9 @@ private:
 
     OsRuntime os_;
     StrataFile file_;
+    AmpereHead ampere_head_;
+    size_t head_offset_ = 0;
+    size_t head_bytes_ = 0;
     TieredExpertCache expert_cache_;
     LoraAdapterManager lora_adapter_;
     EngineOptions opts_{};

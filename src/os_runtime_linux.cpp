@@ -1,3 +1,4 @@
+#include "primary_cuda_device.hpp"
 #include "inkling2/os_runtime.hpp"
 #include "inkling2/logging.hpp"
 
@@ -79,17 +80,10 @@ OsRuntime::OsRuntime() = default;
 OsRuntime::~OsRuntime() = default;
 
 bool OsRuntime::initialize() {
-    const auto flags = cudaSetDeviceFlags(cudaDeviceScheduleBlockingSync | cudaDeviceMapHost);
-    if (flags != cudaSuccess && flags != cudaErrorSetOnActiveProcess) {
-        IK_LOG_WARN("OsRuntime", "cudaSetDeviceFlags: ", cudaGetErrorString(flags));
-    }
-    const auto status = cudaSetDevice(0);
-    if (status != cudaSuccess) {
-        IK_LOG_ERROR("OsRuntime", "cudaSetDevice: ", cudaGetErrorString(status));
-        return false;
-    }
+    const int device = select_primary_cuda_device();
+    if (device < 0) return false;
     profile_ = probe_hardware();
-    IK_LOG_INFO("OsRuntime", "Linux CUDA device ", profile_.gpu_name,
+    IK_LOG_INFO("OsRuntime", "Linux CUDA ordinal=", device, " GPU=", profile_.gpu_name,
                 " driver=", profile_.cuda_driver_version, " runtime=", profile_.cuda_runtime_version,
                 " available VRAM MiB=", profile_.vram_free_bytes / (1024 * 1024));
     return true;
@@ -114,7 +108,8 @@ HardwareProfile OsRuntime::probe_hardware() const {
     cudaDriverGetVersion(&result.cuda_driver_version);
     cudaRuntimeGetVersion(&result.cuda_runtime_version);
     cudaDeviceProp gpu{};
-    if (cudaGetDeviceProperties(&gpu, 0) == cudaSuccess) {
+    int device = -1;
+    if (cudaGetDevice(&device) == cudaSuccess && cudaGetDeviceProperties(&gpu, device) == cudaSuccess) {
         result.gpu_name = gpu.name;
         result.sm_major = gpu.major;
         result.sm_minor = gpu.minor;
