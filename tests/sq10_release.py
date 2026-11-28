@@ -12,8 +12,8 @@ def main() -> None:
     args = parser.parse_args()
     engine = args.engine.resolve(strict=True)
     model = args.model.resolve(strict=True)
-    if not (model.is_file() and model.suffix == ".strata" and model.with_name("tokenizer.json").is_file()):
-        raise SystemExit("Expected the original SQ-10 .strata weights and sibling tokenizer.json")
+    if not (model.is_file() and model.suffix == ".strata"):
+        raise SystemExit("Expected the original SC117 .strata weights")
 
     # Strata answered the English arithmetic prompt with 19 ("4"), then 200010
     # (end of turn). Leave room for more tokens to catch repeated punctuation.

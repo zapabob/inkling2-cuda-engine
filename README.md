@@ -24,7 +24,7 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-Use the original SQ-10 model and its sibling `tokenizer.json` for the release suite. With the model supplied, CTest checks CUDA kernels, all 3,072 routed expert records, and greedy generation against the Strata reference. On a Windows RTX 5060 Ti, the arithmetic fixture returned the digit `4` and stopped within the eight-token limit. The [Inkling2-OS project](https://github.com/zapabob/inkling2-os) runs both repositories’ tests before packaging the paired release.
+Supply the original SQ-10 weights to the release suite. CTest checks CUDA kernels, all 3,072 routed expert records and greedy generation against the Strata reference. The tests pass token IDs directly to the engine. On a Windows RTX 5060 Ti, the arithmetic fixture returned the digit `4` and stopped within the eight-token limit. The paired [Inkling2-OS bridge](https://github.com/zapabob/inkling2-os) embeds the SC117 tokenizer for SQ-10, SQ-15 and SQ-20. It formats conversations and function declarations from clients such as Hermes Agent with the template inside the selected weights.
 
 ### Windows release workflow
 
