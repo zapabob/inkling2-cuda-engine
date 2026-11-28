@@ -186,6 +186,147 @@ QuantFormat expert_code_to_format(uint8_t code) noexcept {
     }
 }
 
+namespace {
+
+constexpr size_t kStrataNumSections = 6;
+constexpr size_t kStrataSectionDescBytes = 64;
+constexpr size_t kStrataTableOffset4K = 0x10;
+constexpr size_t kStrataTableOffset16K = 0x20;
+constexpr uint64_t kStrataPage4K = 4096;
+constexpr uint64_t kStrataPage16K = 16384;
+constexpr size_t kStrataHeaderNeed = kStrataTableOffset16K + kStrataNumSections * kStrataSectionDescBytes + 32;
+
+struct HeaderProbe {
+    std::array<StrataSectionDesc, kStrataNumSections> sections{};
+    bool aligned = true;
+    bool ids = true;
+    bool ranges = true;
+    bool any_section = false;
+    std::string why;
+
+    bool strict() const noexcept { return aligned && ids && ranges && any_section; }
+};
+
+HeaderProbe probe_section_table(const uint8_t* frame, size_t table_off, uint64_t page, uint64_t file_size) {
+    HeaderProbe probe{};
+    auto fail = [&](bool& flag, const std::string& msg) {
+        flag = false;
+        if (probe.why.empty()) probe.why = msg;
+    };
+
+    for (size_t i = 0; i < kStrataNumSections; ++i) {
+        const uint8_t* p = frame + table_off + i * kStrataSectionDescBytes;
+        auto& section = probe.sections[i];
+        section.offset = read_le<uint64_t>(p);
+        section.size = read_le<uint64_t>(p + 8);
+        std::memcpy(section.sha256.data(), p + 16, 32);
+        section.id = read_le<uint32_t>(p + 48);
+        section.flags = read_le<uint32_t>(p + 52);
+
+        if (section.id != i) {
+            fail(probe.ids, "entry " + std::to_string(i) + " has section_id " + std::to_string(section.id));
+        }
+        if (file_size != 0 && section.offset > file_size) {
+            fail(probe.ranges, "Section offset is past EOF");
+        }
+        if (section.size == 0) continue;
+        probe.any_section = true;
+        if (section.offset % page != 0) {
+            fail(probe.aligned, "Section " + std::to_string(i) + " is not " + std::to_string(page / 1024) +
+                                    " KiB aligned (offset " + std::to_string(section.offset) + ")");
+        }
+        if (section.offset < kStrataPage4K || section.offset + section.size < section.offset) {
+            fail(probe.ranges, "Section " + std::to_string(i) + " has an invalid offset " + std::to_string(section.offset));
+        } else if (file_size != 0 && (section.offset > file_size || section.size > file_size - section.offset)) {
+            fail(probe.ranges, "Section " + std::to_string(i) + " ends past EOF");
+        }
+    }
+
+    if (probe.ranges) {
+        std::array<const StrataSectionDesc*, kStrataNumSections> active{};
+        size_t active_n = 0;
+        for (size_t i = 0; i < kStrataNumSections; ++i) {
+            if (probe.sections[i].size != 0) active[active_n++] = &probe.sections[i];
+        }
+        std::sort(active.begin(), active.begin() + static_cast<ptrdiff_t>(active_n),
+                  [](const StrataSectionDesc* a, const StrataSectionDesc* b) { return a->offset < b->offset; });
+        for (size_t k = 1; k < active_n; ++k) {
+            if (active[k]->offset < active[k - 1]->offset + active[k - 1]->size) {
+                fail(probe.ranges, "Sections " + std::to_string(active[k - 1]->id) + " and " +
+                                       std::to_string(active[k]->id) + " overlap");
+                break;
+            }
+        }
+    }
+    return probe;
+}
+
+}  // namespace
+
+bool parse_strata_header_frame(const uint8_t* frame,
+                               size_t frame_len,
+                               uint64_t file_size,
+                               StrataHeaderInfo& out,
+                               std::string& err) {
+    if (frame == nullptr || frame_len < kStrataHeaderNeed) {
+        err = "Short .strata header frame";
+        return false;
+    }
+    if (std::memcmp(frame, "STRATA\0\1", 8) != 0) {
+        err = "Invalid .strata magic bytes";
+        return false;
+    }
+
+    StrataHeaderInfo h{};
+    h.format_version = read_le<uint16_t>(frame + 8);
+    if (h.format_version != 1) {
+        err = "Unsupported .strata format version";
+        return false;
+    }
+    h.profile = read_le<uint16_t>(frame + 12);
+    h.num_sections = read_le<uint16_t>(frame + 14);
+    if (h.num_sections != kStrataNumSections) {
+        err = "Unexpected section count: " + std::to_string(h.num_sections);
+        return false;
+    }
+
+    const HeaderProbe p4k = probe_section_table(frame, kStrataTableOffset4K, kStrataPage4K, file_size);
+    const HeaderProbe p16k = probe_section_table(frame, kStrataTableOffset16K, kStrataPage16K, file_size);
+    if (p4k.strict() && p16k.strict()) {
+        err = "Ambiguous .strata header: valid as both 4 KiB (0x10) and 16 KiB (0x20) layouts";
+        return false;
+    }
+
+    const HeaderProbe* pick = nullptr;
+    if (p16k.strict()) {
+        pick = &p16k;
+        h.layout = StrataLayout::Page16K;
+        h.page_size = static_cast<uint32_t>(kStrataPage16K);
+        h.section_table_offset = static_cast<uint32_t>(kStrataTableOffset16K);
+        h.tile_layout_id = read_le<uint16_t>(frame + 0x10);
+        if (h.tile_layout_id != 0) {
+            err = "Unsupported SQv2 tile layout";
+            return false;
+        }
+    } else if (p4k.strict()) {
+        pick = &p4k;
+        h.layout = StrataLayout::Page4K;
+        h.page_size = static_cast<uint32_t>(kStrataPage4K);
+        h.section_table_offset = static_cast<uint32_t>(kStrataTableOffset4K);
+        h.tile_layout_id = 0;
+    } else {
+        err = "Invalid .strata header: neither 4 KiB (" +
+              (p4k.why.empty() ? std::string("no non-empty sections") : p4k.why) +
+              ") nor 16 KiB (" +
+              (p16k.why.empty() ? std::string("no non-empty sections") : p16k.why) + ")";
+        return false;
+    }
+
+    h.sections = pick->sections;
+    out = h;
+    return true;
+}
+
 bool StrataFile::open(const std::string& path, bool verify_manifest_sha256) {
     path_ = path;
     if (!reader_.open(path)) {
@@ -198,42 +339,27 @@ bool StrataFile::open(const std::string& path, bool verify_manifest_sha256) {
         return false;
     }
 
-    if (std::memcmp(hdr.data(), "STRATA\0\1", 8) != 0) {
-        IK_LOG_ERROR("StrataFormat", "Invalid magic bytes in ", path);
+    std::string header_err;
+    if (!parse_strata_header_frame(hdr.data(), hdr.size(), reader_.file_size(), header_info_, header_err)) {
+        IK_LOG_ERROR("StrataFormat", "Header parse failed for ", path, ": ", header_err);
         return false;
     }
 
-    const uint16_t fmt_ver = read_le<uint16_t>(hdr.data() + 8);
-    const uint16_t n_sec = read_le<uint16_t>(hdr.data() + 14);
-
-    if (n_sec != 6) {
-        IK_LOG_ERROR("StrataFormat", "Unexpected section count: ", n_sec);
-        return false;
-    }
-
-    sections_.resize(n_sec);
-    for (uint16_t i = 0; i < n_sec; ++i) {
-        const uint8_t* p = hdr.data() + 16 + static_cast<size_t>(i) * 64;
-        auto& section = sections_[i];
-        section.offset = read_le<uint64_t>(p);
-        section.size = read_le<uint64_t>(p + 8);
-        std::memcpy(section.sha256.data(), p + 16, 32);
-        section.id = read_le<uint32_t>(p + 48);
-        section.flags = read_le<uint32_t>(p + 52);
-        if (section.id != i || section.offset > reader_.file_size() ||
-            section.size > reader_.file_size() - section.offset ||
-            (section.size && section.offset % 4096 != 0)) {
-            IK_LOG_ERROR("StrataFormat", "Invalid section descriptor ", i);
-            return false;
-        }
-    }
+    sections_.assign(header_info_.sections.begin(), header_info_.sections.end());
 
     IK_LOG_INFO("StrataFormat",
                 "Opened ", path, " (size=", (reader_.file_size() / (1024.0 * 1024.0 * 1024.0)),
-                " GiB, fmt=", fmt_ver, ", sections=", n_sec, ")");
+                " GiB, fmt=", header_info_.format_version,
+                ", layout=", (header_info_.layout == StrataLayout::Page16K ? "16KiB" : "4KiB"),
+                ", tile_layout_id=", header_info_.tile_layout_id,
+                ", sections=", header_info_.num_sections, ")");
 
     // Read and decompress manifest
     const auto& manifest = sections_.front();
+    if (manifest.size == 0 || manifest.size > 64ULL * 1024 * 1024 || sections_[1].size == 0) {
+        IK_LOG_ERROR("StrataFormat", "Invalid manifest or empty trunk section");
+        return false;
+    }
     std::vector<uint8_t> comp_manifest(static_cast<size_t>(manifest.size));
     if (!reader_.read_exact(manifest.offset, comp_manifest.data(), comp_manifest.size())) {
         IK_LOG_ERROR("StrataFormat", "Failed to read compressed manifest at offset ", manifest.offset);
@@ -265,8 +391,14 @@ bool StrataFile::open(const std::string& path, bool verify_manifest_sha256) {
     const size_t total_experts =
         static_cast<size_t>(config_.num_hidden_layers) * static_cast<size_t>(config_.n_routed_experts);
     const size_t idx_bytes = total_experts * 32ULL;
-    if (total_experts > 65536 || directory.size != idx_bytes + (has_load_order ? total_experts * 2 : 0)) {
-        IK_LOG_ERROR("StrataFormat", "Invalid expert directory length: ", directory.size);
+    const size_t exact_dir_bytes = idx_bytes + (has_load_order ? total_experts * 2 : 0);
+    const size_t page = header_info_.page_size;
+    const bool dir_size_ok = directory.size == exact_dir_bytes ||
+        (header_info_.layout == StrataLayout::Page16K &&
+         directory.size == ((exact_dir_bytes + page - 1) / page) * page);
+    if (total_experts > 65536 || !dir_size_ok) {
+        IK_LOG_ERROR("StrataFormat", "Invalid expert directory length: ", directory.size,
+                     " (expected ", exact_dir_bytes, ", page_size=", header_info_.page_size, ")");
         return false;
     }
     std::vector<uint8_t> raw_idx(static_cast<size_t>(directory.size));

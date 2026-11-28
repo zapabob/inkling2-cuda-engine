@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <cstdint>
@@ -587,6 +588,97 @@ bool test_lora_odd_dimension_and_clamp() {
     return ok && expected == input && actual == input;
 }
 
+bool test_strata_header_layouts() {
+    auto write_u16 = [](uint8_t* p, uint16_t v) { std::memcpy(p, &v, sizeof(v)); };
+    auto write_u32 = [](uint8_t* p, uint32_t v) { std::memcpy(p, &v, sizeof(v)); };
+    auto write_u64 = [](uint8_t* p, uint64_t v) { std::memcpy(p, &v, sizeof(v)); };
+    auto write_sec = [&](uint8_t* frame, size_t table_off, uint32_t idx, uint64_t off, uint64_t sz, uint32_t flags) {
+        uint8_t* p = frame + table_off + static_cast<size_t>(idx) * 64;
+        write_u64(p + 0, off);
+        write_u64(p + 8, sz);
+        write_u32(p + 48, idx);
+        write_u32(p + 52, flags);
+    };
+
+    // 1. Classic 4 KiB layout at 0x10
+    {
+        std::vector<uint8_t> hdr(4096, 0);
+        std::memcpy(hdr.data(), "STRATA\0\1", 8);
+        write_u16(hdr.data() + 8, 1);
+        write_u16(hdr.data() + 12, 1);
+        write_u16(hdr.data() + 14, 6);
+        write_sec(hdr.data(), 0x10, 0, 4096, 8192, 0);
+        write_sec(hdr.data(), 0x10, 1, 16384, 65536, 0);
+        write_sec(hdr.data(), 0x10, 2, 0, 0, 0);
+        write_sec(hdr.data(), 0x10, 3, 81920, 104448, 1);
+        write_sec(hdr.data(), 0x10, 4, 188416, 4096, 0);
+        write_sec(hdr.data(), 0x10, 5, 0, 0, 0);
+
+        inkling2::StrataHeaderInfo info{};
+        std::string err;
+        if (!inkling2::parse_strata_header_frame(hdr.data(), hdr.size(), 192512, info, err)) {
+            IK_LOG_ERROR("Test", "4 KiB header parse failed: ", err);
+            return false;
+        }
+        if (info.layout != inkling2::StrataLayout::Page4K || info.page_size != 4096 ||
+            info.section_table_offset != 0x10 || info.sections[0].offset != 4096) {
+            return false;
+        }
+    }
+
+    // 2. SQv2 16 KiB layout at 0x20 (exact geometry of Inkling-2-Mini-SQv2-20-CHiPS.strata)
+    {
+        std::vector<uint8_t> hdr(4096, 0);
+        std::memcpy(hdr.data(), "STRATA\0\1", 8);
+        write_u16(hdr.data() + 8, 1);
+        write_u16(hdr.data() + 12, 1);
+        write_u16(hdr.data() + 14, 6);
+        write_u16(hdr.data() + 0x10, 0);
+        write_sec(hdr.data(), 0x20, 0, 19374751744ULL, 10699ULL, 0);
+        write_sec(hdr.data(), 0x20, 1, 16384ULL, 3671130112ULL, 0);
+        write_sec(hdr.data(), 0x20, 2, 0ULL, 0ULL, 0);
+        write_sec(hdr.data(), 0x20, 3, 19374620672ULL, 114688ULL, 1);
+        write_sec(hdr.data(), 0x20, 4, 3671146496ULL, 15703474176ULL, 0);
+        write_sec(hdr.data(), 0x20, 5, 19374735360ULL, 383ULL, 0);
+
+        inkling2::StrataHeaderInfo info{};
+        std::string err;
+        if (!inkling2::parse_strata_header_frame(hdr.data(), hdr.size(), 19374768128ULL, info, err)) {
+            IK_LOG_ERROR("Test", "16 KiB SQv2 header parse failed: ", err);
+            return false;
+        }
+        if (info.layout != inkling2::StrataLayout::Page16K || info.page_size != 16384 ||
+            info.section_table_offset != 0x20 || info.sections[0].offset != 19374751744ULL ||
+            info.sections[1].offset != 16384ULL || info.sections[3].size != 114688ULL) {
+            return false;
+        }
+    }
+
+    // 3. Reject overlapping sections in 16 KiB layout
+    {
+        std::vector<uint8_t> hdr(4096, 0);
+        std::memcpy(hdr.data(), "STRATA\0\1", 8);
+        write_u16(hdr.data() + 8, 1);
+        write_u16(hdr.data() + 14, 6);
+        write_sec(hdr.data(), 0x20, 0, 16384, 32768, 0);
+        write_sec(hdr.data(), 0x20, 1, 32768, 16384, 0);
+        write_sec(hdr.data(), 0x20, 2, 0, 0, 0);
+        write_sec(hdr.data(), 0x20, 3, 0, 0, 0);
+        write_sec(hdr.data(), 0x20, 4, 0, 0, 0);
+        write_sec(hdr.data(), 0x20, 5, 0, 0, 0);
+
+        inkling2::StrataHeaderInfo info{};
+        std::string err;
+        if (inkling2::parse_strata_header_frame(hdr.data(), hdr.size(), 65536, info, err)) {
+            IK_LOG_ERROR("Test", "Overlapping 16 KiB header should have been rejected");
+            return false;
+        }
+    }
+
+    IK_LOG_INFO("Test", "Dual .strata header layouts (4 KiB + 16 KiB SQv2) verified");
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--sq10-directory") {
         return test_sq10_expert_directory(argv[2]) ? 0 : 1;
@@ -613,6 +705,7 @@ int main(int argc, char** argv) {
 
     if (!test_lora_odd_dimension_and_clamp()) { IK_LOG_ERROR("Test", "FAIL: LoRA odd dimensions and clamp"); ++failed; }
     if (!test_lora_adapter_interface()) { IK_LOG_ERROR("Test", "FAIL: Dynamic LoRA adapter interface"); ++failed; }
+    if (!test_strata_header_layouts()) { IK_LOG_ERROR("Test", "FAIL: Dual .strata header layouts"); ++failed; }
 
     if (failed == 0) {
         IK_LOG_INFO("Test", "All CUDA 13.5 sm_120a tests passed");

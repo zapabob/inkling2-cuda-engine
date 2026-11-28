@@ -172,12 +172,18 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
         IK_LOG_ERROR("Engine", "Unsupported Inkling-2-Mini model dimensions");
         return false;
     }
+    const size_t page_mask = file_.page_size() - 1;
     for (const auto& entry : file_.expert_table()) {
         const size_t gu = expert_matrix_bytes(entry.gu_format, 2 * cfg.intermediate_size, cfg.hidden_size, true);
         const size_t down = expert_matrix_bytes(entry.d_format, cfg.hidden_size, cfg.intermediate_size, false);
-        if (!gu || !down || entry.gu_bytes != gu || ((gu + down + 4095) & ~size_t{4095}) != entry.total_bytes ||
+        const size_t padded_bytes = (gu + down + page_mask) & ~page_mask;
+        if (!gu || !down || entry.gu_bytes != gu || padded_bytes != entry.total_bytes ||
             ((entry.gu_format == QuantFormat::SF4) != (entry.d_format == QuantFormat::SF4))) {
-            IK_LOG_ERROR("Engine", "Unsupported expert layout in ", cfg.build_tier);
+            IK_LOG_ERROR("Engine", "Unsupported expert layout in ", cfg.build_tier,
+                         " at payload offset ", entry.offset_in_sec3, ": ",
+                         quant_format_name(entry.gu_format), "/", quant_format_name(entry.d_format),
+                         ", expected ", gu, "/", padded_bytes, " bytes, found ",
+                         entry.gu_bytes, "/", entry.total_bytes);
             return false;
         }
     }
