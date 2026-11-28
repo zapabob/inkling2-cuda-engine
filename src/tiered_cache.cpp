@@ -315,18 +315,32 @@ bool TieredExpertCache::acquire_experts(int layer,
     }
 
     if (!nvme_reqs.empty()) {
-        if (!file_->reader().read_batch_async(nvme_reqs)) {
+        // Sort NVMe cold-miss reads by physical file offset ascending for sequential SSD queue efficiency
+        std::vector<size_t> io_order(nvme_reqs.size());
+        std::iota(io_order.begin(), io_order.end(), 0);
+        std::sort(io_order.begin(), io_order.end(), [&](size_t a, size_t b) {
+            return nvme_reqs[a].offset < nvme_reqs[b].offset;
+        });
+        std::vector<DirectNvmeReader::ReadReq> sorted_reqs;
+        std::vector<int> sorted_slots;
+        sorted_reqs.reserve(nvme_reqs.size());
+        sorted_slots.reserve(nvme_slots.size());
+        for (size_t idx_io : io_order) {
+            sorted_reqs.push_back(nvme_reqs[idx_io]);
+            sorted_slots.push_back(nvme_slots[idx_io]);
+        }
+        if (!file_->reader().read_batch_async(sorted_reqs)) {
             return false;
         }
-        for (size_t j = 0; j < nvme_slots.size(); ++j) {
-            const int slot = nvme_slots[j];
+        for (size_t j = 0; j < sorted_slots.size(); ++j) {
+            const int slot = sorted_slots[j];
             const size_t idx = static_cast<size_t>(layer) * n_exp_layer + expert_ids[slot];
-            scratch_.remember(idx, nvme_reqs[j].dst_aligned, nvme_reqs[j].bytes_aligned);
+            scratch_.remember(idx, sorted_reqs[j].dst_aligned, sorted_reqs[j].bytes_aligned);
             uint8_t* d_dst = d_stage_[buf] + static_cast<size_t>(slot) * stage_stride_;
-            if (cudaMemcpyAsync(d_dst, nvme_reqs[j].dst_aligned, nvme_reqs[j].bytes_aligned,
+            if (cudaMemcpyAsync(d_dst, sorted_reqs[j].dst_aligned, sorted_reqs[j].bytes_aligned,
                 cudaMemcpyHostToDevice, dma_stream_) != cudaSuccess) return false;
             out_dev_ptrs[slot] = d_dst;
-            stats_.dma_bytes_transferred += nvme_reqs[j].bytes_aligned;
+            stats_.dma_bytes_transferred += sorted_reqs[j].bytes_aligned;
         }
         need_dma_sync = true;
     }
