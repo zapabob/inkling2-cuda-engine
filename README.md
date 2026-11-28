@@ -1,8 +1,8 @@
-# Inkling2 CUDA Engine 1.3.0
+# Inkling2 CUDA Engine 1.4.0
 
 A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits on Blackwell `sm_120a` and places routed experts across GPU memory, pinned host RAM and storage. The Windows desktop and its Hermes integration use this runtime.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.3.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.3.0)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.4.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.4.0)
 
 ## Run a model
 
@@ -14,7 +14,7 @@ Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zst
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.3.0`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.4.0`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
@@ -64,4 +64,4 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.3.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
+CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.4.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
