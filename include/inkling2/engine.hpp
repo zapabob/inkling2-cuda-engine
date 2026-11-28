@@ -51,6 +51,10 @@ public:
     void unload() noexcept;
     bool reset_sequence();
     TieredCacheStats expert_stats() const noexcept { return expert_cache_.stats(); }
+    struct ProjectionStats {
+        uint64_t graph_builds{}, graph_launches{}, q8_mma_launches{}, bf16_mma_launches{};
+    };
+    ProjectionStats projection_stats() const noexcept { return projection_stats_; }
 
     /// Run a single-token 48-logical-layer (Prelude 0..5 + 3x Loop Core 6..17 + Coda 18..23) step.
     bool forward_step(int token_id, int pos, int* out_next_token);
@@ -124,8 +128,15 @@ private:
     size_t trunk_slab_bytes_ = 0;
 
     std::vector<LayerWeights> layers_;
-    std::vector<cudaGraphExec_t> projection_graphs_;
+    struct ProjectionGraph {
+        cudaGraphExec_t executable{};
+        uint64_t q8_nodes{};
+        uint64_t bf16_nodes{};
+    };
+    std::vector<ProjectionGraph> projection_graphs_;
+    ProjectionStats projection_stats_{};
     bool use_q8_tensor_cores_ = false;
+    bool use_bf16_tensor_cores_ = false;
     int8_t* d_q8_codes_ = nullptr;
     float* d_q8_scales_ = nullptr;
     const uint8_t* d_embed_ = nullptr;

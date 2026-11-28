@@ -78,8 +78,10 @@ Inkling2Engine::~Inkling2Engine() {
 
 void Inkling2Engine::unload() noexcept {
     if (compute_stream_) cudaStreamSynchronize(compute_stream_);
-    for (auto graph : projection_graphs_) if (graph) cudaGraphExecDestroy(graph);
+    for (const auto& graph : projection_graphs_)
+        if (graph.executable) cudaGraphExecDestroy(graph.executable);
     projection_graphs_.clear();
+    projection_stats_ = {};
     cuda_free_null(d_q8_codes_);
     cuda_free_null(d_q8_scales_);
     expert_cache_.shutdown();
@@ -370,8 +372,14 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
         const char* value = std::getenv(name);
         return value && std::string_view(value) == "1";
     };
+    const bool sqv2_20 = file_.layout() == StrataLayout::Page16K && cfg.build_tier == "SQ-20";
+    const auto profile_flag = [&](const char* general, const char* sqv2) {
+        return enabled(sqv2_20 && std::getenv(sqv2) ? sqv2 : general);
+    };
     use_q8_tensor_cores_ = enabled("INKLING2_Q8_TENSOR_CORES");
-    if (enabled("INKLING2_CUDA_GRAPHS")) projection_graphs_.resize(n_logical_layers_, nullptr);
+    use_bf16_tensor_cores_ = profile_flag("INKLING2_BF16_TENSOR_CORES", "INKLING2_SQV2_20_BF16_TENSOR_CORES");
+    if (profile_flag("INKLING2_CUDA_GRAPHS", "INKLING2_SQV2_20_CUDA_GRAPHS"))
+        projection_graphs_.resize(n_logical_layers_);
     const auto q8_width = std::max(D, cfg.num_attention_heads * cfg.head_dim);
     const bool alloc_ok =
         (!use_q8_tensor_cores_ || (cuda_alloc_zero(&d_q8_codes_, q8_width) &&
@@ -428,11 +436,15 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     const auto live_hw = os_.probe_hardware();
     const size_t os_safe_ram = static_cast<size_t>(static_cast<double>(live_hw.ram_avail_bytes) * 0.55);
     size_t ram_budget = std::min(opts.ram_budget_mib * size_t{1024 * 1024}, os_safe_ram);
-    const bool sq15 = cfg.build_tier == "SQ-15";
-    const char* vram_limit = sq15 && std::getenv("INKLING2_SQ15_EXPERT_VRAM_MIB")
-        ? "INKLING2_SQ15_EXPERT_VRAM_MIB" : "INKLING2_EXPERT_VRAM_MIB";
-    const char* ram_limit = sq15 && std::getenv("INKLING2_SQ15_EXPERT_RAM_MIB")
-        ? "INKLING2_SQ15_EXPERT_RAM_MIB" : "INKLING2_EXPERT_RAM_MIB";
+    const auto model_limit = [&](const char* general, const char* sq15, const char* sqv2) {
+        if (sqv2_20 && std::getenv(sqv2)) return sqv2;
+        if (cfg.build_tier == "SQ-15" && std::getenv(sq15)) return sq15;
+        return general;
+    };
+    const char* vram_limit = model_limit("INKLING2_EXPERT_VRAM_MIB",
+        "INKLING2_SQ15_EXPERT_VRAM_MIB", "INKLING2_SQV2_20_EXPERT_VRAM_MIB");
+    const char* ram_limit = model_limit("INKLING2_EXPERT_RAM_MIB",
+        "INKLING2_SQ15_EXPERT_RAM_MIB", "INKLING2_SQV2_20_EXPERT_RAM_MIB");
     if (!cap_expert_budget(vram_limit, vram_budget) || !cap_expert_budget(ram_limit, ram_budget)) return false;
     if (!expert_cache_.initialize(file_, vram_budget, ram_budget)) {
         unload();
@@ -440,7 +452,8 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     }
 
     IK_LOG_INFO("Engine", "CUDA graph projections=", projection_graphs_.empty() ? "off" : "on",
-                ", Q8_ROW INT8 Tensor Core=", use_q8_tensor_cores_ ? "on" : "off");
+                ", Q8_ROW INT8 Tensor Core=", use_q8_tensor_cores_ ? "on" : "off",
+                ", BF16 Tensor Core=", use_bf16_tensor_cores_ ? "on" : "off");
     IK_LOG_INFO("Engine", "SC117 ", cfg.build_tier, " engine loaded and ready (max_seq=", opts.max_seq_len, ")");
     return true;
 }
@@ -468,13 +481,20 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
             if (use_q8_tensor_cores_) {
                 kernels::launch_gemv_q8_group_tc(weights.data, d_q8_codes_, d_q8_scales_,
                                                  output, rows, columns, compute_stream_);
+                ++projection_stats_.q8_mma_launches;
             } else {
                 kernels::launch_gemv_q8_row_f32(weights.data, d_quantized_input_, output, rows, columns, compute_stream_);
             }
             break;
         case QuantFormat::BF16:
-            kernels::launch_gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(weights.data),
-                                     input, output, rows, columns, compute_stream_);
+            if (use_bf16_tensor_cores_ && columns % 16 == 0) {
+                kernels::launch_gemv_bf16_tc(reinterpret_cast<const __nv_bfloat16*>(weights.data),
+                                             input, output, rows, columns, compute_stream_);
+                ++projection_stats_.bf16_mma_launches;
+            } else {
+                kernels::launch_gemv_bf16(reinterpret_cast<const __nv_bfloat16*>(weights.data),
+                                         input, output, rows, columns, compute_stream_);
+            }
             break;
         case QuantFormat::F32:
             kernels::launch_gemv_f32(reinterpret_cast<const float*>(weights.data), nullptr,
@@ -505,7 +525,12 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
             }
             apply_controller(input, index);
             kernels::launch_rmsnorm(input, lw.input_norm[index], d_norm_, D, cfg.rms_norm_eps, compute_stream_);
-            kernels::launch_round_q8_g64(d_norm_, d_quantized_input_, D, compute_stream_, d_q8_codes_, d_q8_scales_);
+            const bool needs_q8 = index == 0
+                ? (lw.wq_du.format == QuantFormat::Q8_ROW || lw.wr_du.format == QuantFormat::Q8_ROW ||
+                   lw.gate_attn.format == QuantFormat::Q8_ROW)
+                : (index == 1 ? lw.wk_dv : lw.wv_dv).format == QuantFormat::Q8_ROW;
+            if (needs_q8)
+                kernels::launch_round_q8_g64(d_norm_, d_quantized_input_, D, compute_stream_, d_q8_codes_, d_q8_scales_);
             if (index == 0) {
                 project(lw.wq_du, d_norm_, d_q_, Q_dim, D);
                 project(lw.wr_du, d_norm_, d_r_, cfg.num_attention_heads * cfg.d_rel, D);
@@ -532,17 +557,26 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
         project_inputs();
     } else {
         // Each logical layer has fixed depth counts and persistent buffers across token positions.
-        auto& executable = projection_graphs_[static_cast<size_t>(logical_slot)];
+        auto& slot = projection_graphs_[static_cast<size_t>(logical_slot)];
+        auto& executable = slot.executable;
         if (!executable) {
             cudaGraph_t graph = nullptr;
             if (cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+            const auto before = projection_stats_;
             project_inputs();
+            slot.q8_nodes = projection_stats_.q8_mma_launches - before.q8_mma_launches;
+            slot.bf16_nodes = projection_stats_.bf16_mma_launches - before.bf16_mma_launches;
+            projection_stats_ = before; // capture records work; launch executes it
             if (cudaStreamEndCapture(compute_stream_, &graph) != cudaSuccess || !graph) return false;
             const auto compiled = cudaGraphInstantiate(&executable, graph, 0);
             cudaGraphDestroy(graph);
             if (compiled != cudaSuccess) return false;
+            ++projection_stats_.graph_builds;
         }
         if (cudaGraphLaunch(executable, compute_stream_) != cudaSuccess) return false;
+        ++projection_stats_.graph_launches;
+        projection_stats_.q8_mma_launches += slot.q8_nodes;
+        projection_stats_.bf16_mma_launches += slot.bf16_nodes;
     }
 
     // Append to per-pass isolated K8V8 KV cache + FlashDecoding GQA
@@ -575,7 +609,8 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
         pos + 1, capacity, win,
         cfg.qk_l2_clip_threshold, tau, compute_stream_);
 
-    kernels::launch_round_q8_g64(d_attn_out_, d_quantized_input_, Q_dim, compute_stream_, d_q8_codes_, d_q8_scales_);
+    if (lw.wo_ud.format == QuantFormat::Q8_ROW)
+        kernels::launch_round_q8_g64(d_attn_out_, d_quantized_input_, Q_dim, compute_stream_, d_q8_codes_, d_q8_scales_);
     project(lw.wo_ud, d_attn_out_, d_proj_out_, D, Q_dim);
     kernels::launch_sconv4_step(d_proj_out_, reinterpret_cast<const float*>(lw.attn_sconv),
         d_sconv_attn_ + static_cast<size_t>(logical_slot) * D * 3, d_sconv_out_, D, compute_stream_);

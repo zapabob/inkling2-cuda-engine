@@ -693,6 +693,54 @@ __global__ void kernel_gemv_q8_row_f32(const uint8_t* __restrict__ weights, cons
     if (lane == 0) output[row] = total * scales[row];
 }
 
+// Adjacent MMA output columns accumulate W*hi(x) and W*lo(x), respectively.
+// A single instruction computes both dot products from the same weight fragment.
+__device__ __forceinline__ uint32_t activation_pair(const float* input, bool residual) {
+    const float2 x = *reinterpret_cast<const float2*>(input);
+    auto a = __float2bfloat16_rn(x.x);
+    auto b = __float2bfloat16_rn(x.y);
+    if (residual) {
+        a = __float2bfloat16_rn(x.x - __bfloat162float(a));
+        b = __float2bfloat16_rn(x.y - __bfloat162float(b));
+    }
+    return uint32_t(__bfloat16_as_ushort(a)) | (uint32_t(__bfloat16_as_ushort(b)) << 16);
+}
+
+__global__ void kernel_gemv_bf16_tc(const __nv_bfloat16* weights, const float* input,
+                                    float* output, int rows, int width) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x / 32;
+    const int row = 16 * blockIdx.x + lane / 4;
+    const bool residual = ((lane / 4) & 1) != 0;
+    float d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+    for (int tile = warp * 16; tile < width; tile += 4 * 16) {
+        const int k = tile + 2 * (lane & 3);
+        const size_t at = static_cast<size_t>(row) * width + k;
+        const size_t next = at + 8ULL * width;
+        const auto a0 = row < rows ? *reinterpret_cast<const uint32_t*>(weights + at) : 0u;
+        const auto a1 = row + 8 < rows ? *reinterpret_cast<const uint32_t*>(weights + next) : 0u;
+        const auto a2 = row < rows ? *reinterpret_cast<const uint32_t*>(weights + at + 8) : 0u;
+        const auto a3 = row + 8 < rows ? *reinterpret_cast<const uint32_t*>(weights + next + 8) : 0u;
+        const auto b0 = activation_pair(input + k, residual);
+        const auto b1 = activation_pair(input + k + 8, residual);
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                     : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+    __shared__ float partials[4][16];
+    if ((lane & 3) == 0) {
+        partials[warp][lane / 4] = d0 + d1;
+        partials[warp][8 + lane / 4] = d2 + d3;
+    }
+    __syncthreads();
+    const int out = 16 * blockIdx.x + threadIdx.x;
+    if (threadIdx.x < 16 && out < rows) {
+        const int r = threadIdx.x;
+        output[out] = (partials[0][r] + partials[1][r]) + (partials[2][r] + partials[3][r]);
+    }
+}
+
 // INT8 MMA broadcasts one activation vector across the eight output columns of each tile.
 // Four warps split the K groups. Each group has its own activation scale.
 __global__ void kernel_gemv_q8_group_tc(const uint8_t* weights, const int8_t* codes, const float* scales,
@@ -1395,6 +1443,11 @@ void launch_gemv_f32(const float* W,
                      cudaStream_t stream) {
     const int blocks = (N + 7) / 8;
     kernel_gemv_dense<<<blocks, 256, 0, stream>>>(W, bias, x, y, N, K);
+}
+
+void launch_gemv_bf16_tc(const __nv_bfloat16* weights, const float* input, float* output,
+                         int rows, int width, cudaStream_t stream) {
+    kernel_gemv_bf16_tc<<<(rows + 15) / 16, 128, 0, stream>>>(weights, input, output, rows, width);
 }
 
 void launch_gemv_bf16(const __nv_bfloat16* weights, const float* input, float* output,

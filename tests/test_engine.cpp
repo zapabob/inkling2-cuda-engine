@@ -136,6 +136,36 @@ bool test_bf16_decode_projection() {
     return passed;
 }
 
+bool test_compensated_bf16_projection(int rows, int width) {
+    std::vector<__nv_bfloat16> weights(static_cast<size_t>(rows) * width);
+    std::vector<float> input(width), output(rows);
+    std::vector<double> expected(rows);
+    for (int k = 0; k < width; ++k) input[k] = std::sin(0.17f * k) + 0.0037f;
+    for (int r = 0; r < rows; ++r) {
+        for (int k = 0; k < width; ++k) {
+            const auto index = static_cast<size_t>(r) * width + k;
+            weights[index] = __float2bfloat16(std::cos(0.23f * (r + 1) * k));
+            expected[r] += static_cast<double>(__bfloat162float(weights[index])) * input[k];
+        }
+    }
+    __nv_bfloat16* matrix = nullptr;
+    float *x = nullptr, *y = nullptr;
+    const size_t matrix_bytes = weights.size() * sizeof(*matrix);
+    bool ok = cudaMalloc(&matrix, matrix_bytes) == cudaSuccess &&
+              cudaMalloc(&x, width * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&y, rows * sizeof(float)) == cudaSuccess &&
+              cudaMemcpy(matrix, weights.data(), matrix_bytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+              cudaMemcpy(x, input.data(), width * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (ok) {
+        inkling2::kernels::launch_gemv_bf16_tc(matrix, x, y, rows, width, nullptr);
+        ok = cudaMemcpy(output.data(), y, rows * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        for (int r = 0; ok && r < rows; ++r)
+            ok = std::fabs(output[r] - expected[r]) <= 0.0008 + 0.00002 * std::fabs(expected[r]);
+    }
+    cudaFree(y); cudaFree(x); cudaFree(matrix);
+    return ok;
+}
+
 bool test_relative_logits() {
     constexpr float input[] = {3.0f, 4.0f};
     constexpr float projection[] = {1.0f, -1.0f, 2.0f, 1.0f};
@@ -692,6 +722,9 @@ int main(int argc, char** argv) {
     int failed = 0;
     if (!test_bf16_tensor_core_accuracy() || !test_bf16_tensor_core_accuracy(69, 67, 69)) { IK_LOG_ERROR("Test", "FAIL: BF16 TC"); ++failed; }
     if (!test_bf16_decode_projection())  { IK_LOG_ERROR("Test", "FAIL: BF16 decode projection"); ++failed; }
+    if (!test_compensated_bf16_projection(19, 80) || !test_compensated_bf16_projection(33, 2304)) {
+        IK_LOG_ERROR("Test", "FAIL: compensated BF16 decode Tensor Core"); ++failed;
+    }
     if (!test_int8_tensor_core_accuracy() || !test_int8_tensor_core_accuracy(69, 67, 73)) { IK_LOG_ERROR("Test", "FAIL: INT8 TC"); ++failed; }
     if (!test_nvfp4_tensor_core_smoke() || !test_nvfp4_tensor_core_smoke(69, 67, 144))   { IK_LOG_ERROR("Test", "FAIL: NVFP4 TC"); ++failed; }
     if (!test_so8t_octonion_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: SO(8)T Octonion TC"); ++failed; }

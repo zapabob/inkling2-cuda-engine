@@ -80,6 +80,9 @@ void launch_gemv_f32(const float* W,
 /// BF16 decode GEMV with FP32 activations and accumulation.
 void launch_gemv_bf16(const __nv_bfloat16* weights, const float* input, float* output,
                       int rows, int width, cudaStream_t stream);
+/// BF16 MMA with high/residual activation columns. Width must be divisible by 16.
+void launch_gemv_bf16_tc(const __nv_bfloat16* weights, const float* input, float* output,
+                         int rows, int width, cudaStream_t stream);
 
 /// SF4 decode GEMV with packed E2M1 weights, block scales and the expert's outer scale pair.
 void launch_gemv_sf4_nvfp4(const uint8_t* w_blob,

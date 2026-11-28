@@ -171,11 +171,14 @@ bool TieredExpertCache::initialize(const StrataFile& file,
     if (stats_.nvme_experts) scratch_.open(ExpertScratch::configured_roots(), n_exp, 256ULL * 1024 * 1024);
     origin_reader_ = &file.reader();
 #ifdef _WIN32
-    const char* cached = std::getenv("INKLING2_SQ15_CACHED_READS");
-    if (stats_.nvme_experts && file.config().build_tier == "SQ-15" && cached && std::string_view(cached) == "1") {
+    const char* cached = nullptr;
+    if (file.config().build_tier == "SQ-15") cached = std::getenv("INKLING2_SQ15_CACHED_READS");
+    if (file.config().build_tier == "SQ-20" && file.layout() == StrataLayout::Page16K)
+        cached = std::getenv("INKLING2_SQV2_20_CACHED_READS");
+    if (stats_.nvme_experts && cached && std::string_view(cached) == "1") {
         if (cached_origin_.open_cached_view(file.reader())) {
             origin_reader_ = &cached_origin_;
-            IK_LOG_INFO("TieredCache", "Using the Windows file cache for nonresident SQ-15 experts");
+            IK_LOG_INFO("TieredCache", "Using the Windows file cache for nonresident ", file.config().build_tier, " experts");
         } else {
             IK_LOG_WARN("TieredCache", "Cached view unavailable, keeping direct expert reads");
         }

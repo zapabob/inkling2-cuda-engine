@@ -115,6 +115,7 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
 
     int pos = 0, next = -1;
     const auto before = engine.expert_stats();
+    const auto projection_before = engine.projection_stats();
     const auto prefill_start = Clock::now();
     for (int id : input_ids) {
         if (!engine.forward_step(id, pos++, &next)) return 3;
@@ -130,6 +131,7 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     const auto end = Clock::now();
     const auto seconds = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
     const auto after = engine.expert_stats();
+    const auto projection_after = engine.projection_stats();
     IK_LOG_INFO("RequestTiming", "setup_s=", seconds(prefill_start-start),
                 " input=", input_ids.size(), " prefill_s=", seconds(decode_start-prefill_start),
                 " output=", generated.size(), " decode_s=", seconds(end-decode_start),
@@ -137,7 +139,11 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
                 " origin_wait_s=", static_cast<double>(after.origin_wait_ns-before.origin_wait_ns)*1e-9,
                 " vram_hits=", after.vram_hits-before.vram_hits,
                 " ram_hits=", after.ram_dma_hits-before.ram_dma_hits,
-                " origin_hits=", after.nvme_hits-before.nvme_hits);
+                " origin_hits=", after.nvme_hits-before.nvme_hits,
+                " graph_builds=", projection_after.graph_builds-projection_before.graph_builds,
+                " graph_launches=", projection_after.graph_launches-projection_before.graph_launches,
+                " q8_mma_launches=", projection_after.q8_mma_launches-projection_before.q8_mma_launches,
+                " bf16_mma_launches=", projection_after.bf16_mma_launches-projection_before.bf16_mma_launches);
     std::cout << (generated.size() == static_cast<size_t>(max_new) ? "length" : "stop") << '\t';
     for (size_t i = 0; i < generated.size(); ++i) {
         if (i != 0) std::cout << ',';

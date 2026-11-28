@@ -29,6 +29,9 @@ The resident Windows desktop gives SQ-15 expert cache limits of 6,144 MiB VRAM a
 | `INKLING2_SQ15_CACHED_READS` | Set to `1` for Windows file-cache reads of nonresident SQ-15 experts, or `0` for direct reads. |
 | `INKLING2_EXPERT_NVME_DIR`, `INKLING2_EXPERT_SATA_DIR`, `INKLING2_EXPERT_USB_DIR` | Existing writable directories for temporary cold-expert caches. Each can hold up to 256 MiB and retains 2 GiB free. |
 | `INKLING2_CUDA_GRAPHS`, `INKLING2_Q8_TENSOR_CORES` | Set to `1` to enable optional attention projection graphs or grouped Q8 Tensor Core decoding. Both default off. |
+| `INKLING2_SQV2_20_EXPERT_VRAM_MIB`, `INKLING2_SQV2_20_EXPERT_RAM_MIB` | Cap expert storage for 16 KiB SQ-20 models. The engine checks available GPU and host memory after allocating the trunk and KV cache. |
+| `INKLING2_SQV2_20_CUDA_GRAPHS`, `INKLING2_SQV2_20_BF16_TENSOR_CORES` | Set either to `1` to replay attention projection graphs or run BF16 attention projections on Tensor Cores. BF16 activations use high and residual components with FP32 accumulation. The standalone engine defaults to off. |
+| `INKLING2_SQV2_20_CACHED_READS` | Set to `1` on Windows to allow the file cache to serve experts that exceed both memory tiers. |
 
 The runtime stages BF16, INT8 and NVFP4 matrix tiles in shared memory, vectorizes supported decode projections and orders cold reads by file offset. The kernel library also exposes tiled octonion and triality GEMMs for callers with compatible shapes. Native SC117 generation uses the model's original weights and operators. Request logs include input and output tokens, prefill and decode times, expert hits and time spent reading the original file.
 
