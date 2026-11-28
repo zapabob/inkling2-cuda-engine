@@ -236,6 +236,17 @@ bool DirectNvmeReader::open(const std::string& path) {
     return true;
 }
 
+bool DirectNvmeReader::open_cached_view(const DirectNvmeReader& source) {
+    if (&source == this || !source.is_open()) return false;
+    close();
+    HANDLE cached = ReOpenFile(static_cast<HANDLE>(source.handle_), GENERIC_READ,
+                               FILE_SHARE_READ, FILE_FLAG_OVERLAPPED);
+    if (cached == INVALID_HANDLE_VALUE) return false;
+    handle_ = cached;
+    file_size_ = source.file_size_;
+    return true;
+}
+
 void DirectNvmeReader::close() noexcept {
     if (handle_ != nullptr) {
         CloseHandle(static_cast<HANDLE>(handle_));

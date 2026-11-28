@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -14,6 +15,9 @@
 
 namespace {
 
+constexpr int kDefaultOutput = 512;
+constexpr int kMaxOutput = 1024;
+
 void log_usage() {
     IK_LOG_INFO("CLI", "Usage: inkling2-engine <command> [options]");
     IK_LOG_INFO("CLI", "  --version                                  Print the runtime version");
@@ -21,7 +25,7 @@ void log_usage() {
     IK_LOG_INFO("CLI", "  bench-tc                                   Run CUDA 13.5 sm_120a Tensor Core benchmark (BF16/INT8/NVFP4)");
     IK_LOG_INFO("CLI", "  inspect <path.strata>                      Inspect .strata v1.1 header, manifest, and expert distribution");
     IK_LOG_INFO("CLI", "  bench <path.strata> [tokens=16]            Load SC117 model with 3-Tier Cache and benchmark 48-layer looped decode");
-    IK_LOG_INFO("CLI", "  generate <path.strata> <prompt> [max=16]   Run BPE tokenized 48-layer native generation (writes text to stdout)");
+    IK_LOG_INFO("CLI", "  generate <path.strata> <prompt> [max=512]  Run native generation (maximum 1024 tokens)");
     IK_LOG_INFO("CLI", "  generate-token-ids <path.strata>           Generate from token IDs received on stdin");
     IK_LOG_INFO("CLI", "  serve-token-ids <path.strata>              Serve independent token requests with resident weights");
 }
@@ -80,7 +84,7 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     const auto first = fields.find('\t');
     int max_new;
     if (first == std::string_view::npos || !parse_nonnegative(fields.substr(0, first), max_new)
-        || max_new < 1 || max_new > 128 || max_new >= opts.max_seq_len) return 1;
+        || max_new < 1 || max_new > kMaxOutput || max_new >= opts.max_seq_len) return 1;
     fields.remove_prefix(first + 1);
     const auto second = fields.find('\t');
     std::vector<int> stop_ids, input_ids;
@@ -91,6 +95,8 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     if (!parse_token_ids(fields.substr(0, channels), static_cast<size_t>(opts.max_seq_len - max_new), input_ids)
         || (channels != std::string_view::npos && !parse_channels(fields.substr(channels + 1), prefixes))) return 1;
 
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
     if (!loaded) {
         if (!engine.load(opts)) return 2;
         loaded = true;
@@ -108,9 +114,12 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     }
 
     int pos = 0, next = -1;
+    const auto before = engine.expert_stats();
+    const auto prefill_start = Clock::now();
     for (int id : input_ids) {
         if (!engine.forward_step(id, pos++, &next)) return 3;
     }
+    const auto decode_start = Clock::now();
     std::vector<int> generated;
     for (int i = 0; i < max_new; ++i) {
         if (!select_channel_token(engine, prefixes, generated.size(), next) || out_of_range(next)) return 3;
@@ -118,6 +127,17 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
         generated.push_back(next);
         if (i + 1 < max_new && !engine.forward_step(next, pos++, &next)) return 3;
     }
+    const auto end = Clock::now();
+    const auto seconds = [](Clock::duration d) { return std::chrono::duration<double>(d).count(); };
+    const auto after = engine.expert_stats();
+    IK_LOG_INFO("RequestTiming", "setup_s=", seconds(prefill_start-start),
+                " input=", input_ids.size(), " prefill_s=", seconds(decode_start-prefill_start),
+                " output=", generated.size(), " decode_s=", seconds(end-decode_start),
+                " origin_bytes=", after.nvme_bytes_read-before.nvme_bytes_read,
+                " origin_wait_s=", static_cast<double>(after.origin_wait_ns-before.origin_wait_ns)*1e-9,
+                " vram_hits=", after.vram_hits-before.vram_hits,
+                " ram_hits=", after.ram_dma_hits-before.ram_dma_hits,
+                " origin_hits=", after.nvme_hits-before.nvme_hits);
     std::cout << (generated.size() == static_cast<size_t>(max_new) ? "length" : "stop") << '\t';
     for (size_t i = 0; i < generated.size(); ++i) {
         if (i != 0) std::cout << ',';
@@ -267,11 +287,11 @@ int main(int argc, char** argv) {
         std::string line;
         while (std::getline(std::cin, line)) {
             if (line == "__QUIT__") break;
-            int max_new = 16;
+            int max_new = kDefaultOutput;
             std::string prompt = line;
             const size_t tab = line.find('\t');
             if (tab != std::string::npos) {
-                max_new = std::max(1, std::min(128, std::atoi(line.substr(0, tab).c_str())));
+                max_new = std::clamp(std::atoi(line.substr(0, tab).c_str()), 1, kMaxOutput);
                 prompt = line.substr(tab + 1);
             }
             std::vector<int> prompt_ids = tok.encode(prompt);
@@ -305,7 +325,8 @@ int main(int argc, char** argv) {
         inkling2::EngineOptions opts{};
         opts.strata_path = argv[2];
         const std::string prompt = argv[3];
-        const int max_new = (argc >= 5) ? std::max(1, std::atoi(argv[4])) : 16;
+        int max_new = kDefaultOutput;
+        if (argc >= 5 && (!parse_nonnegative(argv[4], max_new) || max_new < 1 || max_new > kMaxOutput)) return 1;
 
         inkling2::InklingTokenizer tok;
         const std::filesystem::path model_dir = std::filesystem::path(opts.strata_path).parent_path();

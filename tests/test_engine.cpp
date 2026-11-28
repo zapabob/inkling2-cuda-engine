@@ -214,8 +214,7 @@ bool test_q8_group_rounding() {
     return passed;
 }
 
-bool test_bf16_tensor_core_accuracy() {
-    constexpr int M = 32, N = 16, K = 32;
+bool test_bf16_tensor_core_accuracy(int M = 32, int N = 16, int K = 32) {
     std::vector<__nv_bfloat16> hA(M * K), hB(N * K);
     std::vector<float> hC(M * N, 0.0f), hRef(M * N, 0.0f);
 
@@ -254,8 +253,7 @@ bool test_bf16_tensor_core_accuracy() {
     return max_err < 1e-3f;
 }
 
-bool test_int8_tensor_core_accuracy() {
-    constexpr int M = 32, N = 16, K = 64;
+bool test_int8_tensor_core_accuracy(int M = 32, int N = 16, int K = 64) {
     std::vector<int8_t> hA(M * K), hB(N * K);
     std::vector<float> hSa(M, 0.125f), hSb(N, 0.25f), hC(M * N, 0.0f), hRef(M * N, 0.0f);
 
@@ -298,8 +296,7 @@ bool test_int8_tensor_core_accuracy() {
     return max_err < 1e-4f;
 }
 
-bool test_nvfp4_tensor_core_smoke() {
-    constexpr int M = 32, N = 16, K = 64;
+bool test_nvfp4_tensor_core_smoke(int M = 32, int N = 16, int K = 64) {
     // E2M1 code 2 = 1.0f; packed byte 0x22 = (1.0, 1.0). UE4M3 0x38 = 1.0f (exp=7, man=0).
     // Expected dot product of 64 ones = 64.0f.
     uint8_t *dA = nullptr, *dAsf = nullptr, *dB = nullptr, *dBsf = nullptr;
@@ -325,7 +322,7 @@ bool test_nvfp4_tensor_core_smoke() {
 
     float max_err = 0.0f;
     for (float v : hC) {
-        max_err = std::max(max_err, std::fabs(v - 64.0f));
+        max_err = std::max(max_err, std::fabs(v - static_cast<float>(K)));
     }
     IK_LOG_INFO("Test", "NVFP4 sm_120a Tensor Core MMA (m16n8k64 block_scale) status=",
                 cudaGetErrorString(ce), " C[0]=", hC[0], " max_abs_err=", max_err);
@@ -462,10 +459,10 @@ int main(int argc, char** argv) {
     }
 
     int failed = 0;
-    if (!test_bf16_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: BF16 TC"); ++failed; }
+    if (!test_bf16_tensor_core_accuracy() || !test_bf16_tensor_core_accuracy(69, 67, 69)) { IK_LOG_ERROR("Test", "FAIL: BF16 TC"); ++failed; }
     if (!test_bf16_decode_projection())  { IK_LOG_ERROR("Test", "FAIL: BF16 decode projection"); ++failed; }
-    if (!test_int8_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: INT8 TC"); ++failed; }
-    if (!test_nvfp4_tensor_core_smoke())   { IK_LOG_ERROR("Test", "FAIL: NVFP4 TC"); ++failed; }
+    if (!test_int8_tensor_core_accuracy() || !test_int8_tensor_core_accuracy(69, 67, 73)) { IK_LOG_ERROR("Test", "FAIL: INT8 TC"); ++failed; }
+    if (!test_nvfp4_tensor_core_smoke() || !test_nvfp4_tensor_core_smoke(69, 67, 144))   { IK_LOG_ERROR("Test", "FAIL: NVFP4 TC"); ++failed; }
     if (!test_so8t_octonion_tensor_core_accuracy()) { IK_LOG_ERROR("Test", "FAIL: SO(8)T Octonion TC"); ++failed; }
     if (!test_so8t_triality_triple_tc_accuracy())   { IK_LOG_ERROR("Test", "FAIL: Spin(8) Triality Triple TC"); ++failed; }
     if (!test_relative_logits())         { IK_LOG_ERROR("Test", "FAIL: relative logits"); ++failed; }

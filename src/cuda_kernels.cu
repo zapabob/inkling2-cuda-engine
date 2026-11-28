@@ -5,6 +5,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 
+#include <climits>
 #include <cmath>
 #include <cstdint>
 
@@ -48,7 +49,7 @@ __device__ __forceinline__ void swizzle_cta_2d(int grid_m, int grid_n, int group
     const int group_id = linear_id / group_size;
     const int first_tile_m = group_id * group_m;
     const int active_group_m = (grid_m - first_tile_m < group_m) ? (grid_m - first_tile_m) : group_m;
-    tile_m = first_tile_m + (linear_id % active_group_m);
+    tile_m = first_tile_m + ((linear_id % group_size) % active_group_m);
     tile_n = (linear_id % group_size) / active_group_m;
 }
 
@@ -123,7 +124,7 @@ kernel_gemm_bf16_tc_sm120(const __nv_bfloat16* __restrict__ A,
         const int g_b_row = cta_col + ld_row;
         const int g_k = k_tile * kBK + ld_col;
 
-        if (g_a_row < M && (g_k + 7) < K) {
+        if (g_a_row < M && (K % 8 == 0) && (g_k + 7) < K) {
             ik_cp_async_cg_16b(&smem_a[stage][ld_row][ld_col], A + static_cast<size_t>(g_a_row) * K + g_k);
         } else {
             #pragma unroll
@@ -133,7 +134,7 @@ kernel_gemm_bf16_tc_sm120(const __nv_bfloat16* __restrict__ A,
                                                     : __float2bfloat16(0.0f);
             }
         }
-        if (g_b_row < N && (g_k + 7) < K) {
+        if (g_b_row < N && (K % 8 == 0) && (g_k + 7) < K) {
             ik_cp_async_cg_16b(&smem_b[stage][ld_row][ld_col], B + static_cast<size_t>(g_b_row) * K + g_k);
         } else {
             #pragma unroll
@@ -268,7 +269,7 @@ kernel_gemm_q8_row_tc_sm120(const int8_t* __restrict__ A,
         const int g_b_row = cta_col + ld_row;
         const int g_k = k_tile * kBK + ld_col;
 
-        if (g_a_row < M && (g_k + 15) < K) {
+        if (g_a_row < M && (K % 16 == 0) && (g_k + 15) < K) {
             ik_cp_async_cg_16b(&smem_a[stage][ld_row][ld_col], A + static_cast<size_t>(g_a_row) * K + g_k);
         } else {
             #pragma unroll
@@ -277,7 +278,7 @@ kernel_gemm_q8_row_tc_sm120(const int8_t* __restrict__ A,
                     (g_a_row < M && (g_k + e) < K) ? A[static_cast<size_t>(g_a_row) * K + g_k + e] : 0;
             }
         }
-        if (g_b_row < N && (g_k + 15) < K) {
+        if (g_b_row < N && (K % 16 == 0) && (g_k + 15) < K) {
             ik_cp_async_cg_16b(&smem_b[stage][ld_row][ld_col], B + static_cast<size_t>(g_b_row) * K + g_k);
         } else {
             #pragma unroll
@@ -425,7 +426,7 @@ kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
         const int g_b_row = cta_col + ld_row;
         const int g_kb = kb0 + ld_col;
 
-        if (g_a_row < M && (g_kb + 15) < k_half) {
+        if (g_a_row < M && (k_half % 16 == 0) && (g_kb + 15) < k_half) {
             ik_cp_async_cg_16b(&smem_a[stage][ld_row][ld_col], A_fp4 + static_cast<size_t>(g_a_row) * k_half + g_kb);
         } else {
             #pragma unroll
@@ -434,7 +435,7 @@ kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
                     (g_a_row < M && (g_kb + e) < k_half) ? A_fp4[static_cast<size_t>(g_a_row) * k_half + g_kb + e] : 0;
             }
         }
-        if (g_b_row < N && (g_kb + 15) < k_half) {
+        if (g_b_row < N && (k_half % 16 == 0) && (g_kb + 15) < k_half) {
             ik_cp_async_cg_16b(&smem_b[stage][ld_row][ld_col], B_fp4 + static_cast<size_t>(g_b_row) * k_half + g_kb);
         } else {
             #pragma unroll
@@ -446,7 +447,7 @@ kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
 
         if (tid < kBM) {
             const int r = cta_row + tid;
-            if (r < M && (sf0 + 7) < k_sf) {
+            if (r < M && (k_sf % 8 == 0) && (sf0 + 7) < k_sf) {
                 *reinterpret_cast<uint64_t*>(&smem_sfa[stage][tid][0]) =
                     *reinterpret_cast<const uint64_t*>(A_sf + static_cast<size_t>(r) * k_sf + sf0);
             } else {
@@ -458,7 +459,7 @@ kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
         } else if (tid < kBM + kBN) {
             const int r_local = tid - kBM;
             const int r = cta_col + r_local;
-            if (r < N && (sf0 + 7) < k_sf) {
+            if (r < N && (k_sf % 8 == 0) && (sf0 + 7) < k_sf) {
                 *reinterpret_cast<uint64_t*>(&smem_sfb[stage][r_local][0]) =
                     *reinterpret_cast<const uint64_t*>(B_sf + static_cast<size_t>(r) * k_sf + sf0);
             } else {
@@ -1793,17 +1794,21 @@ kernel_so8t_octonion_tc_gemm_sm120(
 
 }  // namespace
 
-void launch_so8t_octonion_tc_gemm_sm120(const __half* X,
+cudaError_t launch_so8t_octonion_tc_gemm_sm120(const __half* X,
                                         const __half* W_oct,
                                         float* Y,
                                         int M,
                                         int in_groups,
                                         int out_groups,
                                         cudaStream_t stream) {
+    if (!X || !W_oct || !Y || M <= 0 || M % 128 != 0 ||
+        in_groups <= 0 || in_groups % 4 != 0 || in_groups > INT_MAX / 8 ||
+        out_groups <= 0 || out_groups % 16 != 0 || out_groups > INT_MAX / 8) return cudaErrorInvalidValue;
     const int N = out_groups * 8;
     const dim3 grid(static_cast<unsigned int>(N / 128),
                     static_cast<unsigned int>(M / 128), 1u);
     kernel_so8t_octonion_tc_gemm_sm120<<<grid, 256, 0, stream>>>(X, W_oct, Y, M, in_groups, out_groups);
+    return cudaGetLastError();
 }
 
 // ============================================================================
@@ -1973,7 +1978,7 @@ kernel_so8t_triality_triple_tc_gemm_sm120(
 
 }  // namespace
 
-void launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
+cudaError_t launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
                                                const __half* W_oct,
                                                float* Y_v,
                                                float* Y_sp,
@@ -1982,11 +1987,15 @@ void launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
                                                int in_groups,
                                                int out_groups,
                                                cudaStream_t stream) {
+    if (!X || !W_oct || !Y_v || !Y_sp || !Y_sm || M <= 0 || M % 64 != 0 ||
+        in_groups <= 0 || in_groups % 4 != 0 || in_groups > INT_MAX / 8 ||
+        out_groups <= 0 || out_groups % 8 != 0 || out_groups > INT_MAX / 8) return cudaErrorInvalidValue;
     const int N = out_groups * 8;
     const dim3 grid(static_cast<unsigned int>(N / 64),
                     static_cast<unsigned int>(M / 64), 1u);
     kernel_so8t_triality_triple_tc_gemm_sm120<<<grid, 256, 0, stream>>>(
         X, W_oct, Y_v, Y_sp, Y_sm, M, in_groups, out_groups);
+    return cudaGetLastError();
 }
 
 }  // namespace inkling2::kernels

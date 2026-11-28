@@ -30,6 +30,7 @@ struct TieredCacheStats {
     std::array<uint64_t, ExpertScratch::media_count> scratch_hits{};
     uint64_t dma_bytes_transferred = 0;
     uint64_t nvme_bytes_read = 0;
+    uint64_t origin_wait_ns = 0;
 };
 
 /// 3-Tier (VRAM -> Pinned Host RAM -> Direct NVMe) MoE Expert Cache for SC117 SQ-10 / SQ-15 / SQ-20.
@@ -70,6 +71,10 @@ private:
     };
 
     ExpertScratch scratch_;
+#ifdef _WIN32
+    DirectNvmeReader cached_origin_;
+#endif
+    const DirectNvmeReader* origin_reader_ = nullptr;
     const StrataFile* file_ = nullptr;
     // Windows WDDM-safe multi-chunk VRAM slabs (512 MiB per chunk avoids single-block WDDM alloc failures)
     static constexpr size_t kVramChunkBytes = 512ULL * 1024ULL * 1024ULL;

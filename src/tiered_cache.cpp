@@ -2,7 +2,10 @@
 #include "inkling2/logging.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
 #include <numeric>
+#include <string_view>
 
 namespace inkling2 {
 
@@ -43,6 +46,10 @@ void TieredExpertCache::shutdown() noexcept {
     }
     ram_chunks_.clear();
     scratch_.clear();
+    origin_reader_ = nullptr;
+#ifdef _WIN32
+    cached_origin_.close();
+#endif
     slots_.clear();
 }
 
@@ -162,6 +169,18 @@ bool TieredExpertCache::initialize(const StrataFile& file,
     }
 
     if (stats_.nvme_experts) scratch_.open(ExpertScratch::configured_roots(), n_exp, 256ULL * 1024 * 1024);
+    origin_reader_ = &file.reader();
+#ifdef _WIN32
+    const char* cached = std::getenv("INKLING2_SQ15_CACHED_READS");
+    if (stats_.nvme_experts && file.config().build_tier == "SQ-15" && cached && std::string_view(cached) == "1") {
+        if (cached_origin_.open_cached_view(file.reader())) {
+            origin_reader_ = &cached_origin_;
+            IK_LOG_INFO("TieredCache", "Using the Windows file cache for nonresident SQ-15 experts");
+        } else {
+            IK_LOG_WARN("TieredCache", "Cached view unavailable, keeping direct expert reads");
+        }
+    }
+#endif
     stats_.vram_bytes = vram_used;
     stats_.ram_bytes = ram_used;
 
@@ -329,9 +348,12 @@ bool TieredExpertCache::acquire_experts(int layer,
             sorted_reqs.push_back(nvme_reqs[idx_io]);
             sorted_slots.push_back(nvme_slots[idx_io]);
         }
-        if (!file_->reader().read_batch_async(sorted_reqs)) {
+        const auto read_start = std::chrono::steady_clock::now();
+        if (!origin_reader_->read_batch_async(sorted_reqs)) {
             return false;
         }
+        stats_.origin_wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - read_start).count());
         for (size_t j = 0; j < sorted_slots.size(); ++j) {
             const int slot = sorted_slots[j];
             const size_t idx = static_cast<size_t>(layer) * n_exp_layer + expert_ids[slot];

@@ -422,8 +422,12 @@ bool Inkling2Engine::load(const EngineOptions& opts) {
     const auto live_hw = os_.probe_hardware();
     const size_t os_safe_ram = static_cast<size_t>(static_cast<double>(live_hw.ram_avail_bytes) * 0.55);
     size_t ram_budget = std::min(opts.ram_budget_mib * size_t{1024 * 1024}, os_safe_ram);
-    if (!cap_expert_budget("INKLING2_EXPERT_VRAM_MIB", vram_budget) ||
-        !cap_expert_budget("INKLING2_EXPERT_RAM_MIB", ram_budget)) return false;
+    const bool sq15 = cfg.build_tier == "SQ-15";
+    const char* vram_limit = sq15 && std::getenv("INKLING2_SQ15_EXPERT_VRAM_MIB")
+        ? "INKLING2_SQ15_EXPERT_VRAM_MIB" : "INKLING2_EXPERT_VRAM_MIB";
+    const char* ram_limit = sq15 && std::getenv("INKLING2_SQ15_EXPERT_RAM_MIB")
+        ? "INKLING2_SQ15_EXPERT_RAM_MIB" : "INKLING2_EXPERT_RAM_MIB";
+    if (!cap_expert_budget(vram_limit, vram_budget) || !cap_expert_budget(ram_limit, ram_budget)) return false;
     if (!expert_cache_.initialize(file_, vram_budget, ram_budget)) {
         unload();
         return false;

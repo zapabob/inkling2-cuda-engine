@@ -219,7 +219,8 @@ void launch_argmax(const float* logits, int* out_token, int V, cudaStream_t stre
 /// SO(8)T Octonion (O) Tensor Core GEMM (Gen-3 Direct PTX ldmatrix.x4 + mma.m16n8k16 + SHFL.BFLY R(w)).
 /// Computes Y[M, 8*out_groups] (FP32) = OctonionMatMul(X[M, 8*in_groups] FP16, W_oct[out_groups, in_groups, 8] FP16)
 /// with 1/8th parameter compression and 48KB 3-stage XOR-swizzled shared memory pipeline.
-void launch_so8t_octonion_tc_gemm_sm120(const __half* X,
+/// Requires M and N divisible by 128, K divisible by 32. Returns cudaErrorInvalidValue for unsupported shapes.
+cudaError_t launch_so8t_octonion_tc_gemm_sm120(const __half* X,
                                         const __half* W_oct,
                                         float* Y,
                                         int M,
@@ -230,7 +231,8 @@ void launch_so8t_octonion_tc_gemm_sm120(const __half* X,
 /// Spin(8) Triality Triple-Inference Fused Tensor Core GEMM (60.95 TFLOPS, 1/24 params):
 /// Simultaneously computes Y_v (X*W), Y_sp (X*conj(W)), Y_sm (W*X) from ONE weight read
 /// using 32 KiB zero-padding XOR 2-stage SMEM + direct PTX ldmatrix.x4 + mma.m16n8k16.
-void launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
+/// Requires M and N divisible by 64, K divisible by 32. Returns cudaErrorInvalidValue for unsupported shapes.
+cudaError_t launch_so8t_triality_triple_tc_gemm_sm120(const __half* X,
                                                const __half* W_oct,
                                                float* Y_v,
                                                float* Y_sp,

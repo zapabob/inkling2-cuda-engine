@@ -72,6 +72,10 @@ public:
     DirectNvmeReader& operator=(const DirectNvmeReader&) = delete;
 
     bool open(const std::string& path);
+#ifdef _WIN32
+    /// Open a cached overlapped handle to the same read-only file object.
+    bool open_cached_view(const DirectNvmeReader& source);
+#endif
     void close() noexcept;
     bool is_open() const noexcept;
     uint64_t file_size() const noexcept { return file_size_; }

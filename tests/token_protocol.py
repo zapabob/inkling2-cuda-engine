@@ -12,6 +12,8 @@ def main() -> None:
         ("serve-token-ids", "", 0, ""),
         ("generate-token-ids", "", 1, ""),
         ("serve-token-ids", "0\t1\t2\n", 1, "error\t1\n"),
+        ("serve-token-ids", "1024\t1\t2\n", 2, "error\t2\n"),
+        ("serve-token-ids", "1025\t1\t2\n", 1, "error\t1\n"),
         ("generate-token-ids", "0\t1\t2\n", 1, ""),
         ("serve-token-ids", "8\t1\t2\t3,4;3,5\n", 2, "error\t2\n"),
         ("serve-token-ids", "8\t1\t2\t3;3,4\n", 1, "error\t1\n"),
