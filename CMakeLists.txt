@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
 # The model uses Blackwell-specific Tensor Core instructions.
 set(CMAKE_CUDA_ARCHITECTURES 120a)
-project(inkling2_cuda_engine VERSION 1.5.1 LANGUAGES CXX CUDA)
+project(inkling2_cuda_engine VERSION 1.5.2 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

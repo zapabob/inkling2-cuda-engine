@@ -1,8 +1,8 @@
-# Inkling2 CUDA Engine 1.5.1
+# Inkling2 CUDA Engine 1.5.2
 
 A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits on Blackwell `sm_120a` and places routed experts across GPU memory, pinned host RAM and storage. The Windows desktop and its Hermes integration use this runtime.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.1) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.1)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.2) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.2)
 
 ## Resident CHiPS prompt processing
 
@@ -47,7 +47,7 @@ Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zst
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.5.1`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.5.2`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
@@ -56,6 +56,8 @@ Each completed resident request writes a `RequestTiming` record to the engine lo
 The native loader accepts classic 4 KiB SC117 packs and SQv2 packs with 16 KiB pages and tile layout 0, including [Kujira’s CHiPS SQ-20](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated). Use `inspect` to read the section geometry, manifest and expert directory. Pass the same file directly to `serve-token-ids` for native decoding. The loader uses the page size from the selected layout to validate each expert payload.
 
 The resident Windows desktop gives SQ-15 expert cache limits of 6,144 MiB VRAM and 2,048 MiB pinned RAM. Cold experts can use a cached read-only Windows handle to the original model. Hot expert preloading still uses direct I/O. The runtime checks available GPU and host memory before allocating.
+
+Inkling2 Desktop 1.5.2 leaves the worker unloaded on Windows sign-in and loads it on demand through its loopback bridge. USB scratch is opt-in when launching the Windows console with `-UseUsbCache`. For standalone engine processes, pass a USB scratch directory explicitly through the environment variable below.
 
 | Setting | Effect |
 |---|---|
