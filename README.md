@@ -1,12 +1,12 @@
-# Inkling2 CUDA Engine 1.4.0
+# Inkling2 CUDA Engine 1.5.0
 
 A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits on Blackwell `sm_120a` and places routed experts across GPU memory, pinned host RAM and storage. The Windows desktop and its Hermes integration use this runtime.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.4.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.4.0)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.0)
 
 ## Windows CHiPS cold start on two GPUs
 
-This development build uses the RTX 5060 Ti for the transformer and can place the 883.4 MiB BF16 vocabulary projection on an RTX 3080. On this Windows host the GPUs exchange activations and logits through pinned host memory. Expert weights stay in their original Strata format and are read the first time the router selects them.
+The Windows 1.5.0 engine uses the RTX 5060 Ti for the transformer and can place the 883.4 MiB BF16 vocabulary projection on an RTX 3080. On this Windows host the GPUs exchange activations and logits through pinned host memory. Expert weights stay in their original Strata format and are read the first time the router selects them.
 
 | Time in seconds | Previous local build | Dual GPU and first-use expert loading |
 | --- | ---: | ---: |
@@ -16,9 +16,9 @@ This development build uses the RTX 5060 Ti for the transformer and can place th
 
 These are medians of two runs per build in the same Windows boot without another inference worker. The test used the same SATA SSD, CHiPS weights, 4,096 context, 29 input token IDs, eight-token output limit, CUDA Graph and BF16 Tensor Core settings, and expert-memory caps. The prompt was *What is 2 + 2? Reply only with the digit.* Both builds returned **4**. Each cold run started a new engine process with empty GPU and expert caches. The Windows file cache was left in its normal state.
 
-First-use loading read 1,690 of 3,072 experts for this prompt, about 8.01 GiB. Some of the old startup wait moves into the first request. The first response took 103.47–140.87 seconds on the new build and 143.68–148.84 seconds on the previous build. A single control run with the new loader and the companion disabled reached ready in 18.37 seconds and returned the first answer in 96.55 seconds. The main startup saving comes from changing when experts are read. The companion moves 883.4 MiB of weights off the primary GPU.
+The previous loader spent a median 62.18 seconds reading and placing 2,085 experts in VRAM and 31.80 seconds reading and placing 987 in pinned RAM. First-use loading read 1,690 of 3,072 experts for this prompt, about 8.01 GiB. Some of the old startup wait moves into the first request. The first response took 103.47–140.87 seconds on the new build and 143.68–148.84 seconds on the previous build. A single control run with the new loader and the companion disabled reached ready in 18.37 seconds and returned the first answer in 96.55 seconds. The main startup saving comes from changing when experts are read. The companion moves 883.4 MiB of weights off the primary GPU.
 
-Through the installed Windows desktop at 131,072 context, one cold run per build took 93.71 s and 22.42 s respectively to become ready. The same question returned **4** with a stop token in 121.11 s and 82.25 s respectively, measured from the HTTP request. Both requests contained 29 prompt tokens.
+Through the installed Windows desktop at 131,072 context, one cold run per build took 93.71 s and 22.42 s respectively to become ready. The same question returned **4** with a stop token in 121.11 s and 82.25 s respectively, measured from the HTTP request. Both requests contained 29 prompt tokens. Repeating the question on the resident new worker took 22.96 s. The comparison used the compatible-device baseline at `5ad364c` and the new loader and companion at `7959ff5`.
 
 ## Run a model
 
@@ -30,7 +30,7 @@ Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zst
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.4.0`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.5.0`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
@@ -82,6 +82,6 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.4.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
+CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.5.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
 
 The companion uses the MIT-licensed CUDA device-buffer and stream helpers and warp reduction from [rtx3080-cuda135-kernels](https://github.com/zapabob/rtx3080-cuda135-kernels/tree/13c077106166a89f92adc3a19916a05bb6579c97). The BF16 projection reads the original CHiPS weights. Pinned host buffers transfer activations and logits on systems without peer access.
