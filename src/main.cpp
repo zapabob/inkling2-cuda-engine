@@ -80,7 +80,7 @@ bool select_channel_token(inkling2::Inkling2Engine& engine, ChannelPrefixes& rem
 }
 
 int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOptions& opts,
-                     bool& loaded, std::string_view fields) {
+                     bool& loaded, bool reuse, std::string_view fields) {
     const auto first = fields.find('\t');
     int max_new;
     if (first == std::string_view::npos || !parse_nonnegative(fields.substr(0, first), max_new)
@@ -100,8 +100,6 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     if (!loaded) {
         if (!engine.load(opts)) return 2;
         loaded = true;
-    } else if (!engine.reset_sequence()) {
-        return 3;
     }
     const int vocab_size = engine.file().config().unpadded_vocab_size;
     const auto out_of_range = [vocab_size](int id) { return id < 0 || id >= vocab_size; };
@@ -113,13 +111,12 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
         })) return 1;
     }
 
-    int pos = 0, next = -1;
+    int pos = static_cast<int>(input_ids.size()), next = -1;
+    size_t reused = 0;
     const auto before = engine.expert_stats();
     const auto projection_before = engine.projection_stats();
     const auto prefill_start = Clock::now();
-    for (int id : input_ids) {
-        if (!engine.forward_step(id, pos++, &next)) return 3;
-    }
+    if (!engine.prefill(input_ids, max_new, reuse, next, reused)) return 3;
     const auto decode_start = Clock::now();
     std::vector<int> generated;
     for (int i = 0; i < max_new; ++i) {
@@ -133,7 +130,7 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     const auto after = engine.expert_stats();
     const auto projection_after = engine.projection_stats();
     IK_LOG_INFO("RequestTiming", "setup_s=", seconds(prefill_start-start),
-                " input=", input_ids.size(), " prefill_s=", seconds(decode_start-prefill_start),
+                " input=", input_ids.size(), " reused_prefix=", reused, " prefill_s=", seconds(decode_start-prefill_start),
                 " output=", generated.size(), " decode_s=", seconds(end-decode_start),
                 " origin_bytes=", after.nvme_bytes_read-before.nvme_bytes_read,
                 " origin_wait_s=", static_cast<double>(after.origin_wait_ns-before.origin_wait_ns)*1e-9,
@@ -214,6 +211,9 @@ int generate_from_token_ids(const char* path, bool resident, int context) {
     opts.strata_path = path;
     opts.max_seq_len = context;
     inkling2::Inkling2Engine engine;
+    const char* setting = std::getenv("INKLING2_PROMPT_PREFIX_CACHE");
+    if (!setting) setting = std::getenv("INKLING2_LOCAL_CONSOLE");
+    const bool reuse = resident && setting && std::string_view(setting) == "1";
     bool loaded = false;
     do {
         std::string line;
@@ -234,10 +234,11 @@ int generate_from_token_ids(const char* path, bool resident, int context) {
             continue;
         }
         if (resident && std::string_view(line).starts_with("adapter\t")) {
+            if (line != "adapter\tstatus") engine.forget_prompt();
             handle_adapter_command(engine, loaded, std::string_view(line).substr(8));
             continue;
         }
-        const int status = generate_request(engine, opts, loaded, line);
+        const int status = generate_request(engine, opts, loaded, reuse, line);
         if (status != 0) {
             if (resident) std::cout << "error\t" << status << std::endl;
             return status;

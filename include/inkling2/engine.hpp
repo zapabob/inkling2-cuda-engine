@@ -51,6 +51,9 @@ public:
     bool load(const EngineOptions& opts);
     void unload() noexcept;
     bool reset_sequence();
+    /// Process a validated prompt. A resident CHiPS worker may restore its last matching prefix.
+    bool prefill(const std::vector<int>& tokens, int max_new, bool reuse, int& next, size_t& reused);
+    void forget_prompt() noexcept { prefix_tokens_.clear(); }
     TieredCacheStats expert_stats() const noexcept { return expert_cache_.stats(); }
     struct ProjectionStats {
         uint64_t graph_builds{}, graph_launches{}, q8_mma_launches{}, bf16_mma_launches{};
@@ -115,6 +118,12 @@ private:
 
     const uint8_t* trunk_ptr(const std::string& name) const noexcept;
     bool execute_physical_layer(int layer_id, int logical_slot, int pos, int& depth_count, int prior_depth_count);
+
+    bool advance_hidden(int token_id, int pos, int& depth_count);
+    bool project_output(int depth_count, int* out_next_token);
+    bool copy_prefix_convolutions(bool restore);
+    std::vector<int> prefix_tokens_;
+    float* d_prefix_conv_ = nullptr;
 
     OsRuntime os_;
     StrataFile file_;

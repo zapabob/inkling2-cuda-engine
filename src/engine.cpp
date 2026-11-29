@@ -96,6 +96,8 @@ void Inkling2Engine::unload() noexcept {
     cuda_free_null(d_k_scales_);
     cuda_free_null(d_v_cache_);
     cuda_free_null(d_v_scales_);
+    forget_prompt();
+    cuda_free_null(d_prefix_conv_);
     cuda_free_null(d_sconv_attn_);
     cuda_free_null(d_sconv_k_);
     cuda_free_null(d_sconv_v_);
@@ -737,6 +739,7 @@ bool Inkling2Engine::execute_physical_layer(int layer_id, int logical_slot, int 
 }
 
 bool Inkling2Engine::reset_sequence() {
+    forget_prompt();
     // Attention only reads KV entries through the current position. The causal
     // convolutions also read the preceding three activations at position zero.
     const auto& cfg = file_.config();
@@ -749,7 +752,74 @@ bool Inkling2Engine::reset_sequence() {
            cudaMemsetAsync(d_sconv_v_, 0, kv, compute_stream_) == cudaSuccess;
 }
 
+bool Inkling2Engine::copy_prefix_convolutions(bool restore) {
+    const auto& cfg = file_.config();
+    const size_t slots = static_cast<size_t>(n_logical_layers_) * 3;
+    const size_t hidden = slots * cfg.hidden_size;
+    const size_t kv = slots * cfg.num_key_value_heads * cfg.head_dim;
+    const std::array<float*, 4> live{d_sconv_attn_, d_sconv_mlp_, d_sconv_k_, d_sconv_v_};
+    const std::array<size_t, 4> counts{hidden, hidden, kv, kv};
+    size_t offset = 0;
+    for (size_t i = 0; i < live.size(); ++i) {
+        float* saved = d_prefix_conv_ + offset;
+        if (cudaMemcpyAsync(restore ? live[i] : saved, restore ? saved : live[i],
+                            counts[i] * sizeof(float), cudaMemcpyDeviceToDevice, compute_stream_) != cudaSuccess)
+            return false;
+        offset += counts[i];
+    }
+    return true;
+}
+
+bool Inkling2Engine::prefill(const std::vector<int>& tokens, int max_new, bool reuse, int& next, size_t& reused) {
+    reused = 0;
+    if (tokens.empty() || max_new <= 0 || max_new >= opts_.max_seq_len ||
+        tokens.size() > static_cast<size_t>(opts_.max_seq_len - max_new)) return false;
+    const auto& cfg = file_.config();
+    const bool chips = file_.layout() == StrataLayout::Page16K && cfg.build_tier == "SQ-20";
+    // Keep KV in its original slots. Reserve for the entire generation before allowing reuse
+    // so neither this decode nor the preceding one can wrap the local attention rings.
+    const size_t prefix = tokens.size() - 1;
+    bool cache = reuse && chips && prefix > 0 && cfg.sliding_window_size > 0 &&
+                 tokens.size() + static_cast<size_t>(max_new) <= static_cast<size_t>(cfg.sliding_window_size);
+    if (cache && !d_prefix_conv_) {
+        const size_t floats = static_cast<size_t>(n_logical_layers_) * 6 *
+            (cfg.hidden_size + cfg.num_key_value_heads * cfg.head_dim);
+        const auto status = cudaMalloc(&d_prefix_conv_, floats * sizeof(float));
+        if (status == cudaErrorMemoryAllocation) {
+            (void)cudaGetLastError();
+            cache = false;
+        } else if (status != cudaSuccess) return false;
+    }
+    if (cache && !prefix_tokens_.empty() && prefix_tokens_.size() <= prefix &&
+        std::equal(prefix_tokens_.begin(), prefix_tokens_.end(), tokens.begin())) {
+        if (!copy_prefix_convolutions(true)) return false;
+        reused = prefix_tokens_.size();
+    } else if (!reset_sequence()) return false;
+
+    for (size_t i = reused; i < prefix; ++i) {
+        // Only the final prompt position contributes logits to the generation protocol.
+        const int pos = static_cast<int>(i);
+        if (chips) {
+            int depth_count = 0;
+            if (!advance_hidden(tokens[i], pos, depth_count)) return false;
+        } else if (!forward_step(tokens[i], pos, &next)) return false;
+    }
+    if (cache && reused < prefix) {
+        if (!copy_prefix_convolutions(false)) return false;
+        prefix_tokens_.assign(tokens.begin(), tokens.end() - 1);
+    }
+    return forward_step(tokens.back(), static_cast<int>(prefix), &next);
+}
+
 bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
+    if (!prefix_tokens_.empty() &&
+        (pos < static_cast<int>(prefix_tokens_.size()) || pos >= file_.config().sliding_window_size))
+        forget_prompt();
+    int depth_count = 0;
+    return advance_hidden(token_id, pos, depth_count) && project_output(depth_count, out_next_token);
+}
+
+bool Inkling2Engine::advance_hidden(int token_id, int pos, int& depth_count) {
     const auto& cfg = file_.config();
     const int D = cfg.hidden_size;
 
@@ -761,7 +831,7 @@ bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
         d_h_, token_id, cfg.vocab_size, D, cfg.rms_norm_eps, compute_stream_);
 
     int logical_slot = 0;
-    int depth_count = 0;
+    depth_count = 0;
 
     // Stage 1: Prelude (Layers 0..5)
     for (int l = 0; l < cfg.loop_core_start; ++l) {
@@ -794,6 +864,12 @@ bool Inkling2Engine::forward_step(int token_id, int pos, int* out_next_token) {
         if (!execute_physical_layer(l, logical_slot++, pos, depth_count, -1)) return false;
     }
 
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool Inkling2Engine::project_output(int depth_count, int* out_next_token) {
+    const auto& cfg = file_.config();
+    const int D = cfg.hidden_size;
     // Final RMSNorm + Unembed + Softcapping + Argmax
     kernels::launch_depth_mix(d_depth_, depth_count, d_h_, d_final_query_, d_sub_input_, D, compute_stream_);
     if (lora_adapter_.is_active()) {

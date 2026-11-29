@@ -1,8 +1,25 @@
-# Inkling2 CUDA Engine 1.5.0
+# Inkling2 CUDA Engine 1.5.1
 
 A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits on Blackwell `sm_120a` and places routed experts across GPU memory, pinned host RAM and storage. The Windows desktop and its Hermes integration use this runtime.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.0) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.0)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.1) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.1)
+
+## Resident CHiPS prompt processing
+
+The desktop measured the following medians over three repeats per build with a single 131,072-capacity worker per build. The same 29-token `2 + 2` request returned `4` in one output token in all six trials. The RTX 5060 Ti 16 GB ran the transformer, and the RTX 3080 10 GB ran the BF16 output projection. Model, temperature (zero), output limit (eight), and expert placement matched across builds.
+
+| Per repeated request | 1.5.0 | Resident prefix update in 1.5.1 |
+| --- | ---: | ---: |
+| HTTP round trip | 47.80 s | 3.13 s |
+| Input processing | 46.38 s | 1.72 s |
+| Generation | 1.39 s | 1.38 s |
+| Expert bytes read from the model file | 19.47 GiB | 1.37 GiB |
+
+The updated worker restored 28 of 29 input tokens. End-to-end time fell by 44.67 s (93.46%) for this repeated prompt. When the question changed to `3 + 5`, both builds returned `8`, in 47.79 s and 47.86 s respectively. The longer 131K setting describes available capacity. [Individual measurements through the Windows desktop](https://github.com/zapabob/inkling2-os/blob/v1.5.1/README.md#repeating-a-question-on-the-windows-desktop)
+
+On the local desktop, the resident worker keeps the state immediately before the last input token. The next request may reuse that state when its token IDs begin with the entire saved prefix. The RTX 5060 Ti processes any remaining input. With the RTX 3080 companion enabled, the last input position and subsequent decode positions still run the vocabulary projection, sampling constraints and stop checks for the current request. Earlier CHiPS input positions update the transformer without projecting unused logits.
+
+The worker retains one prefix, including its causal convolution state and existing KV entries. It resets on a mismatch, worker restart, or adapter change. A request whose input plus output budget exceeds the model's sliding attention window uses full prefill, preserving the 131,072 context limit. `reused_prefix` in `RequestTiming` counts restored input tokens. Set `INKLING2_PROMPT_PREFIX_CACHE=0` to disable reuse. Outside local-console mode, the resident worker requires `INKLING2_PROMPT_PREFIX_CACHE=1` to enable it.
 
 ## Windows CHiPS cold start on two GPUs
 
@@ -30,7 +47,7 @@ Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zst
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.5.0`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.5.1`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
@@ -70,7 +87,7 @@ An active adapter adds a norm-limited low-rank residual to the final hidden stat
 
 `serve-token-ids MODEL --context 131072` retains weights between requests. `generate-token-ids MODEL` performs one request. The default context is 4,096. Budget up to 1,024 output tokens within the selected window. At 131,072 positions, the global and sliding K8/V8 caches with scales require 2,301,100,032 bytes before weights and working memory.
 
-Send `warmup` on a line to preload a resident worker. For generation, send the output limit, comma-separated stop IDs and comma-separated input IDs as tab-separated fields. An optional fourth field supplies channel header alternatives separated by semicolons. The engine chooses the highest-scoring allowed token at each constrained position, then continues greedy decoding. The response contains a finish reason and token IDs. Each request starts a fresh sequence. Closing stdin releases the worker.
+Send `warmup` on a line to preload a resident worker. For generation, send the output limit, comma-separated stop IDs and comma-separated input IDs as tab-separated fields. An optional fourth field supplies channel header alternatives separated by semicolons. The engine chooses the highest-scoring allowed token at each constrained position, then continues greedy decoding. The response contains a finish reason and token IDs. Each request uses its own input, output constraints and stop IDs. Closing stdin releases the worker.
 
 ## Build and qualification
 
@@ -82,6 +99,6 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.5.0/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
+CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.5.1/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
 
 The companion uses the MIT-licensed CUDA device-buffer and stream helpers and warp reduction from [rtx3080-cuda135-kernels](https://github.com/zapabob/rtx3080-cuda135-kernels/tree/13c077106166a89f92adc3a19916a05bb6579c97). The BF16 projection reads the original CHiPS weights. Pinned host buffers transfer activations and logits on systems without peer access.
