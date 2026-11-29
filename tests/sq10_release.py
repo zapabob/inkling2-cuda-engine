@@ -23,7 +23,8 @@ def main() -> None:
     )
     result = subprocess.run([str(engine), "generate-token-ids", str(model)],
                             input=f"8\t200006,200010,199999\t{inputs}\n", text=True,
-                            stdout=subprocess.PIPE, timeout=600, check=True)
+                            stdout=subprocess.PIPE, timeout=600, check=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     actual = result.stdout.rstrip("\r\n")
     if actual != "stop\t19":
         raise SystemExit(f"SQ-10 reference mismatch: expected token 19 followed by a stop, received {actual!r}")
@@ -36,7 +37,8 @@ def main() -> None:
     forced = f"1\t199999\t{inputs}\t18\n"
     branched = f"1\t199999\t{inputs}\t18;19\n"
     with subprocess.Popen([str(engine), "serve-token-ids", str(model), "--context", "131072"], text=True,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as resident:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as resident:
         try:
             output, _ = resident.communicate("warmup\n" + request + different + forced + branched + request, timeout=600)
         except subprocess.TimeoutExpired:
