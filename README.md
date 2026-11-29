@@ -51,6 +51,8 @@ Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zst
 
 ## Memory and CUDA
 
+Each completed resident request writes a `RequestTiming` record to the engine log. `origin_bytes` and `origin_hits` count reads from the model file. `scratch_nvme_hits`, `scratch_sata_hits` and `scratch_usb_hits` count expert reads served by each configured temporary cache. The weights can stay on the internal NVMe while removable storage supplies a bounded cache.
+
 The native loader accepts classic 4 KiB SC117 packs and SQv2 packs with 16 KiB pages and tile layout 0, including [Kujira’s CHiPS SQ-20](https://huggingface.co/Kujira/Inkling-2-Mini-Strata-CHiPS-Abliterated). Use `inspect` to read the section geometry, manifest and expert directory. Pass the same file directly to `serve-token-ids` for native decoding. The loader uses the page size from the selected layout to validate each expert payload.
 
 The resident Windows desktop gives SQ-15 expert cache limits of 6,144 MiB VRAM and 2,048 MiB pinned RAM. Cold experts can use a cached read-only Windows handle to the original model. Hot expert preloading still uses direct I/O. The runtime checks available GPU and host memory before allocating.
