@@ -1,8 +1,16 @@
-# Inkling2 CUDA Engine 1.5.3
+# Inkling2 CUDA Engine 1.5.4
 
 A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits across a two-GPU workstation: a Blackwell `sm_120a` RTX 5060 Ti runs the transformer, and an Ampere `sm_86` RTX 3080 can run the BF16 vocabulary projection. Routed experts are placed across GPU memory, pinned host RAM and storage.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.3) · [Compatible Inkling2 Desktop 1.5.2](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.2)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.4) · [Compatible Inkling2 Desktop 1.5.4](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.4)
+
+## Performance in 1.5.4
+
+The sm_86 promoted FP16 Tensor Core GEMM now uses 16 half words of shared-memory padding rather
+than 8. On an RTX 3080 companion (M=N=1024, K=2048) the measured rate rose from 73,662 to
+109,056 GFLOP/s (+48%) with the same maximum absolute error (0.013450). The change keeps the
+accumulation order and model numerics unchanged. All sm_120a CUDA tests and the Ampere GEMM accuracy
+test pass; the sm_120a Tensor Core benchmark remains finite.
 
 ## Supported GPUs
 
@@ -56,7 +64,7 @@ Extract the Windows ZIP into the desktop's `bin` directory. Keep `cudart64_13.dl
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.5.3`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.5.4`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
@@ -115,3 +123,4 @@ ctest --test-dir build --output-on-failure --no-tests=error
 CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. The sm_86 suite includes the companion vocabulary projection and the promoted FP16 GEMM accuracy test; it skips when no Ampere device is visible. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.5.1/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
 
 The companion uses the MIT-licensed CUDA device-buffer and stream helpers and warp reduction from [rtx3080-cuda135-kernels](https://github.com/zapabob/rtx3080-cuda135-kernels/tree/13c077106166a89f92adc3a19916a05bb6579c97). The full-rate FP16-accumulate GEMM was ported from the same repository. The BF16 projection reads the original CHiPS weights. Pinned host buffers transfer activations and logits on systems without peer access.
+
