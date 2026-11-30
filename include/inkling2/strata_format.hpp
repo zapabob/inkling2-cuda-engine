@@ -29,6 +29,11 @@ const char* quant_format_name(QuantFormat fmt) noexcept;
 QuantFormat parse_quant_format(const std::string& s) noexcept;
 QuantFormat expert_code_to_format(uint8_t code) noexcept;
 
+enum class StrataLayout : uint8_t {
+    Page4K  = 0,
+    Page16K = 1,
+};
+
 struct StrataSectionDesc {
     uint64_t id = 0;
     uint64_t flags = 0;
@@ -36,6 +41,24 @@ struct StrataSectionDesc {
     uint64_t size = 0;
     std::array<uint8_t, 32> sha256{};
 };
+
+struct StrataHeaderInfo {
+    StrataLayout layout = StrataLayout::Page4K;
+    uint32_t page_size = 4096;
+    uint32_t section_table_offset = 16;
+    uint16_t tile_layout_id = 0;
+    uint16_t format_version = 0;
+    uint16_t profile = 0;
+    uint16_t num_sections = 0;
+    std::array<StrataSectionDesc, 6> sections{};
+};
+
+/// Parse a 4 KiB .strata header frame supporting both 4 KiB (0x10) and 16 KiB (0x20, SQv2) layouts.
+bool parse_strata_header_frame(const uint8_t* frame,
+                               size_t frame_len,
+                               uint64_t file_size,
+                               StrataHeaderInfo& out,
+                               std::string& err);
 
 struct TrunkTensorDesc {
     std::string name;
@@ -104,6 +127,9 @@ public:
 
     const std::string& path() const noexcept { return path_; }
     const Inkling2Config& config() const noexcept { return config_; }
+    StrataLayout layout() const noexcept { return header_info_.layout; }
+    uint32_t page_size() const noexcept { return header_info_.page_size; }
+    uint16_t tile_layout_id() const noexcept { return header_info_.tile_layout_id; }
     const std::vector<StrataSectionDesc>& sections() const noexcept { return sections_; }
     const std::vector<TrunkTensorDesc>& trunk_tensors() const noexcept { return trunk_tensors_; }
     const std::vector<ExpertIndexEntry>& expert_table() const noexcept { return expert_table_; }
@@ -127,6 +153,7 @@ private:
 
     std::string path_;
     DirectNvmeReader reader_;
+    StrataHeaderInfo header_info_{};
     Inkling2Config config_;
     std::vector<StrataSectionDesc> sections_;
     std::vector<TrunkTensorDesc> trunk_tensors_;

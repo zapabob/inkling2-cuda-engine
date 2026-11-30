@@ -1,5 +1,6 @@
 #pragma once
 
+#include "inkling2/lora_adapter.hpp"
 #include "inkling2/os_runtime.hpp"
 #include "inkling2/strata_format.hpp"
 #include "inkling2/tiered_cache.hpp"
@@ -63,6 +64,8 @@ public:
     static TensorCoreBenchResult benchmark_tensor_cores(int M = 1024, int N = 2304, int K = 2304, int iters = 50);
 
     const StrataFile& file() const noexcept { return file_; }
+    LoraAdapterManager& lora_adapter() noexcept { return lora_adapter_; }
+    const LoraAdapterManager& lora_adapter() const noexcept { return lora_adapter_; }
 
 private:
     struct Controller {
@@ -110,6 +113,7 @@ private:
     OsRuntime os_;
     StrataFile file_;
     TieredExpertCache expert_cache_;
+    LoraAdapterManager lora_adapter_;
     EngineOptions opts_{};
     // Prefix offsets in positions, one entry per logical visit plus an end sentinel.
     std::vector<size_t> kv_offsets_;

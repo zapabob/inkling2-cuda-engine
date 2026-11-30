@@ -1,6 +1,7 @@
 #include "inkling2/cuda_kernels.cuh"
 #include "inkling2/engine.hpp"
 #include "inkling2/logging.hpp"
+#include "inkling2/lora_adapter.hpp"
 #include "inkling2/strata_sk_codec.hpp"
 
 #include <cuda_bf16.h>
@@ -21,7 +22,10 @@ bool test_sq10_expert_directory(const char* model) {
     const auto& directory = file.sections().at(3);
     const auto count = file.expert_table().size();
     const auto per_layer = static_cast<size_t>(file.config().n_routed_experts);
-    if (!count || !per_layer || directory.id != 3 || !(directory.flags & 1u) || directory.size != count * 34) return false;
+    const bool dir_ok = (file.layout() == inkling2::StrataLayout::Page16K)
+        ? (directory.size >= count * 34 && directory.size - count * 34 < file.page_size())
+        : (directory.size == count * 34);
+    if (!count || !per_layer || directory.id != 3 || !(directory.flags & 1u) || !dir_ok) return false;
     std::vector<uint8_t> records(count * 32);
     std::vector<uint16_t> order(count);
     if (!file.reader().read_exact(directory.offset, records.data(), records.size()) ||
@@ -449,6 +453,154 @@ bool test_so8t_triality_triple_tc_accuracy() {
     return (ce == cudaSuccess) && (max_err < 2e-2f);
 }
 
+bool test_lora_adapter_interface() {
+    inkling2::LoraAdapterManager mgr;
+    constexpr uint32_t dim = 8;
+    constexpr uint32_t rank = 2;
+    std::string err;
+
+    std::vector<float> a(rank * dim, 0.25f);
+    std::vector<float> b(dim * rank, 0.5f);
+    if (!mgr.load_adapter_memory(dim, rank, 2.0f, 1, a, b, err)) {
+        IK_LOG_ERROR("Test", "LoRA load_adapter_memory failed: ", err);
+        return false;
+    }
+    if (!mgr.validate_adapter(dim, err)) {
+        IK_LOG_ERROR("Test", "LoRA validate_adapter failed: ", err);
+        return false;
+    }
+
+    // Inactive adapter must leave base output bit-identical.
+    const float x[dim] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float y_inactive[dim] = {2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f};
+    mgr.apply_residual(x, y_inactive, dim);
+    for (float v : y_inactive) {
+        if (v != 2.0f) return false;
+    }
+
+    // Active adapter applies W_effective residual on both host reference and GPU device kernel.
+    if (!mgr.activate_adapter(dim, err)) return false;
+    if (!mgr.adapter_status().device_ready) return false;
+    float y_active[dim] = {2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f, 2.0f};
+    mgr.apply_residual(x, y_active, dim, 100.0f);
+    if (std::fabs(y_active[0] - 4.0f) > 1e-4f) return false;
+
+    float* d_h = nullptr;
+    float h_gpu_in[dim] = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    float h_gpu_out[dim]{};
+    bool gpu_ok = cudaMalloc(&d_h, dim * sizeof(float)) == cudaSuccess
+        && cudaMemcpy(d_h, h_gpu_in, dim * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (gpu_ok) {
+        mgr.apply_residual_device(d_h, dim, nullptr, 100.0f);
+        gpu_ok = cudaDeviceSynchronize() == cudaSuccess
+            && cudaMemcpy(h_gpu_out, d_h, dim * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+    }
+    if (d_h) cudaFree(d_h);
+    // Expected on GPU: h_in (1.0) + delta (2.0) = 3.0
+    if (!gpu_ok || std::fabs(h_gpu_out[0] - 3.0f) > 1e-4f) {
+        IK_LOG_ERROR("Test", "LoRA GPU kernel residual mismatch: got=", h_gpu_out[0]);
+        return false;
+    }
+
+    mgr.deactivate_adapter();
+    if (mgr.adapter_status().active || mgr.adapter_status().device_ready) return false;
+    if (!mgr.rollback_adapter(err) || !mgr.adapter_status().device_ready) return false;
+
+    IK_LOG_INFO("Test", "Dynamic LoRA GPU kernel + adapter interface verified (host/GPU match, rollback OK)");
+    return true;
+}
+
+bool test_strata_header_layouts() {
+    auto write_u16 = [](uint8_t* p, uint16_t v) { std::memcpy(p, &v, sizeof(v)); };
+    auto write_u32 = [](uint8_t* p, uint32_t v) { std::memcpy(p, &v, sizeof(v)); };
+    auto write_u64 = [](uint8_t* p, uint64_t v) { std::memcpy(p, &v, sizeof(v)); };
+    auto write_sec = [&](uint8_t* frame, size_t table_off, uint32_t idx, uint64_t off, uint64_t sz, uint32_t flags) {
+        uint8_t* p = frame + table_off + static_cast<size_t>(idx) * 64;
+        write_u64(p + 0, off);
+        write_u64(p + 8, sz);
+        write_u32(p + 48, idx);
+        write_u32(p + 52, flags);
+    };
+
+    // 1. Classic 4 KiB layout at 0x10
+    {
+        std::vector<uint8_t> hdr(4096, 0);
+        std::memcpy(hdr.data(), "STRATA\0\1", 8);
+        write_u16(hdr.data() + 8, 1);
+        write_u16(hdr.data() + 12, 1);
+        write_u16(hdr.data() + 14, 6);
+        write_sec(hdr.data(), 0x10, 0, 4096, 8192, 0);
+        write_sec(hdr.data(), 0x10, 1, 16384, 65536, 0);
+        write_sec(hdr.data(), 0x10, 2, 0, 0, 0);
+        write_sec(hdr.data(), 0x10, 3, 81920, 104448, 1);
+        write_sec(hdr.data(), 0x10, 4, 188416, 4096, 0);
+        write_sec(hdr.data(), 0x10, 5, 0, 0, 0);
+
+        inkling2::StrataHeaderInfo info{};
+        std::string err;
+        if (!inkling2::parse_strata_header_frame(hdr.data(), hdr.size(), 192512, info, err)) {
+            IK_LOG_ERROR("Test", "4 KiB header parse failed: ", err);
+            return false;
+        }
+        if (info.layout != inkling2::StrataLayout::Page4K || info.page_size != 4096 ||
+            info.section_table_offset != 0x10 || info.sections[0].offset != 4096) {
+            return false;
+        }
+    }
+
+    // 2. SQv2 16 KiB layout at 0x20 (exact geometry of Inkling-2-Mini-SQv2-20-CHiPS.strata)
+    {
+        std::vector<uint8_t> hdr(4096, 0);
+        std::memcpy(hdr.data(), "STRATA\0\1", 8);
+        write_u16(hdr.data() + 8, 1);
+        write_u16(hdr.data() + 12, 1);
+        write_u16(hdr.data() + 14, 6);
+        write_u16(hdr.data() + 0x10, 0);
+        write_sec(hdr.data(), 0x20, 0, 19374751744ULL, 10699ULL, 0);
+        write_sec(hdr.data(), 0x20, 1, 16384ULL, 3671130112ULL, 0);
+        write_sec(hdr.data(), 0x20, 2, 0ULL, 0ULL, 0);
+        write_sec(hdr.data(), 0x20, 3, 19374620672ULL, 114688ULL, 1);
+        write_sec(hdr.data(), 0x20, 4, 3671146496ULL, 15703474176ULL, 0);
+        write_sec(hdr.data(), 0x20, 5, 19374735360ULL, 383ULL, 0);
+
+        inkling2::StrataHeaderInfo info{};
+        std::string err;
+        if (!inkling2::parse_strata_header_frame(hdr.data(), hdr.size(), 19374768128ULL, info, err)) {
+            IK_LOG_ERROR("Test", "16 KiB SQv2 header parse failed: ", err);
+            return false;
+        }
+        if (info.layout != inkling2::StrataLayout::Page16K || info.page_size != 16384 ||
+            info.section_table_offset != 0x20 || info.sections[0].offset != 19374751744ULL ||
+            info.sections[1].offset != 16384ULL || info.sections[3].size != 114688ULL) {
+            return false;
+        }
+    }
+
+    // 3. Reject overlapping sections in 16 KiB layout
+    {
+        std::vector<uint8_t> hdr(4096, 0);
+        std::memcpy(hdr.data(), "STRATA\0\1", 8);
+        write_u16(hdr.data() + 8, 1);
+        write_u16(hdr.data() + 14, 6);
+        write_sec(hdr.data(), 0x20, 0, 16384, 32768, 0);
+        write_sec(hdr.data(), 0x20, 1, 32768, 16384, 0);
+        write_sec(hdr.data(), 0x20, 2, 0, 0, 0);
+        write_sec(hdr.data(), 0x20, 3, 0, 0, 0);
+        write_sec(hdr.data(), 0x20, 4, 0, 0, 0);
+        write_sec(hdr.data(), 0x20, 5, 0, 0, 0);
+
+        inkling2::StrataHeaderInfo info{};
+        std::string err;
+        if (inkling2::parse_strata_header_frame(hdr.data(), hdr.size(), 65536, info, err)) {
+            IK_LOG_ERROR("Test", "Overlapping 16 KiB header should have been rejected");
+            return false;
+        }
+    }
+
+    IK_LOG_INFO("Test", "Dual .strata header layouts (4 KiB + 16 KiB SQv2) verified");
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -474,6 +626,8 @@ int main(int argc, char** argv) {
     if (!test_context_boundary(false) || !test_context_boundary(true)) {
         IK_LOG_ERROR("Test", "FAIL: 131072-position global attention or sliding cache wrap"); ++failed;
     }
+    if (!test_lora_adapter_interface())  { IK_LOG_ERROR("Test", "FAIL: Dynamic LoRA adapter interface"); ++failed; }
+    if (!test_strata_header_layouts())   { IK_LOG_ERROR("Test", "FAIL: Dual .strata header layouts"); ++failed; }
 
     if (failed == 0) {
         IK_LOG_INFO("Test", "All CUDA 13.5 sm_120a tests passed");

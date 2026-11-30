@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.28)
-# The model uses Blackwell-specific Tensor Core instructions.
-set(CMAKE_CUDA_ARCHITECTURES 120a)
+# sm_120a keeps the native Blackwell Tensor Core paths; sm_86 builds the
+# software NVFP4 fallbacks so the engine also runs on RTX 3080-class GPUs.
+set(CMAKE_CUDA_ARCHITECTURES "86-real;120a-real")
 project(inkling2_cuda_engine VERSION 1.1.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -37,6 +38,7 @@ set(core_sources
     src/tiered_cache.cpp
     src/expert_scratch.cpp
     src/tokenizer.cpp
+    src/lora_adapter.cpp
     src/cuda_kernels.cu
     src/engine.cpp
 )

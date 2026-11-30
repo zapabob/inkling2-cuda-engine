@@ -76,11 +76,11 @@ bool select_channel_token(inkling2::Inkling2Engine& engine, ChannelPrefixes& rem
 }
 
 int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOptions& opts,
-                     bool& loaded, std::string_view fields) {
+                     bool& loaded, std::string_view fields, bool stream_tokens = false) {
     const auto first = fields.find('\t');
     int max_new;
     if (first == std::string_view::npos || !parse_nonnegative(fields.substr(0, first), max_new)
-        || max_new < 1 || max_new > 128 || max_new >= opts.max_seq_len) return 1;
+        || max_new < 1 || max_new > 1024 || max_new >= opts.max_seq_len) return 1;
     fields.remove_prefix(first + 1);
     const auto second = fields.find('\t');
     std::vector<int> stop_ids, input_ids;
@@ -116,7 +116,15 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
         if (!select_channel_token(engine, prefixes, generated.size(), next) || out_of_range(next)) return 3;
         if (std::find(stop_ids.begin(), stop_ids.end(), next) != stop_ids.end()) break;
         generated.push_back(next);
+        if (stream_tokens) {
+            std::cout << "tok\t" << next << '\n' << std::flush;
+            if (!std::cout) return 4;
+        }
         if (i + 1 < max_new && !engine.forward_step(next, pos++, &next)) return 3;
+    }
+    if (stream_tokens) {
+        std::cout << "done\t" << (generated.size() == static_cast<size_t>(max_new) ? "length" : "stop") << std::endl;
+        return std::cout ? 0 : 4;
     }
     std::cout << (generated.size() == static_cast<size_t>(max_new) ? "length" : "stop") << '\t';
     for (size_t i = 0; i < generated.size(); ++i) {
@@ -125,6 +133,53 @@ int generate_request(inkling2::Inkling2Engine& engine, const inkling2::EngineOpt
     }
     std::cout << std::endl;
     return std::cout ? 0 : 4;
+}
+
+bool handle_adapter_command(inkling2::Inkling2Engine& engine, bool loaded, std::string_view cmd) {
+    std::string err;
+    const uint32_t expected_dim = loaded ? static_cast<uint32_t>(engine.file().config().hidden_size) : 0u;
+    if (cmd == "status") {
+        const auto st = engine.lora_adapter().adapter_status();
+        std::cout << "adapter\tstatus\tloaded=" << (st.loaded ? 1 : 0)
+                  << ",active=" << (st.active ? 1 : 0)
+                  << ",device_ready=" << (st.device_ready ? 1 : 0)
+                  << ",rank=" << st.rank
+                  << ",hidden_dim=" << st.hidden_dim
+                  << ",steps=" << st.evolution_steps << std::endl;
+        return true;
+    }
+    if (cmd.starts_with("load\t")) {
+        const std::string path(cmd.substr(5));
+        if (engine.lora_adapter().load_adapter(path, err)) {
+            std::cout << "adapter\tok\tloaded" << std::endl;
+        } else {
+            std::cout << "adapter\terr\t" << err << std::endl;
+        }
+        return true;
+    }
+    if (cmd == "activate") {
+        if (engine.lora_adapter().activate_adapter(expected_dim, err)) {
+            std::cout << "adapter\tok\tactive" << std::endl;
+        } else {
+            std::cout << "adapter\terr\t" << err << std::endl;
+        }
+        return true;
+    }
+    if (cmd == "deactivate") {
+        engine.lora_adapter().deactivate_adapter();
+        std::cout << "adapter\tok\tinactive" << std::endl;
+        return true;
+    }
+    if (cmd == "rollback") {
+        if (engine.lora_adapter().rollback_adapter(err)) {
+            std::cout << "adapter\tok\trolled_back" << std::endl;
+        } else {
+            std::cout << "adapter\terr\t" << err << std::endl;
+        }
+        return true;
+    }
+    std::cout << "adapter\terr\tunknown adapter command" << std::endl;
+    return true;
 }
 
 int generate_from_token_ids(const char* path, bool resident, int context) {
@@ -151,7 +206,17 @@ int generate_from_token_ids(const char* path, bool resident, int context) {
             std::cout << "ready" << std::endl;
             continue;
         }
-        const int status = generate_request(engine, opts, loaded, line);
+        if (resident && std::string_view(line).starts_with("adapter\t")) {
+            handle_adapter_command(engine, loaded, std::string_view(line).substr(8));
+            continue;
+        }
+        bool stream_tokens = false;
+        std::string_view fields(line);
+        if (fields.starts_with("stream\t")) {
+            stream_tokens = true;
+            fields.remove_prefix(7);
+        }
+        const int status = generate_request(engine, opts, loaded, fields, stream_tokens);
         if (status != 0) {
             if (resident) std::cout << "error\t" << status << std::endl;
             return status;
