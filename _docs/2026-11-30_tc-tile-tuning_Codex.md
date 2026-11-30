@@ -30,3 +30,6 @@ reported as measured, not an unverified speedup claim.
 
 ## Final local state caveat (18:15)
 After the tuning runs, a fresh rebuild of the unchanged baseline source (git diff empty) produced CUDA misaligned address failures in several sm_120a tests and inf rates in ench-tc. The same tests and benchmark passed before the tuning loop, so this is attributed to the local GPU/driver state rather than a source change; no source change is claimed. A GPU reset or restart is needed before repeating these local measurements.
+
+## Implemented optimization: Ampere GEMM shared-memory padding (18:36)
+A dedicated benchmark (mpere_gemm_bench.cu, M=N=1024, K=2048, sm_86 RTX 3080) compared kSmemPad values with inkling2-tests.exe --ampere-gemm as the accuracy gate. Baseline kSmemPad=8: 73,662 GFLOP/s, max_abs_err 0.013450. kSmemPad=16: 108,268 GFLOP/s, same max_abs_err 0.013450 (+47%). The kSmemPad=16 change is applied to src/ampere_gemm.cu; full CUDA test suite passes, --ampere-gemm passes with max_abs_err 0.00565, and sm_120a ench-tc remains finite (BF16 32.34 / INT8 68.55 / NVFP4 81.45). Stale-object failures were resolved by a clean CMake rebuild.

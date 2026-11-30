@@ -1,0 +1,50 @@
+[
+  {
+    "gflops": 73661.82,
+    "genome": "4-3-8",
+    "err": 0.01345,
+    "ok": true
+  },
+  {
+    "gflops": 73046.05,
+    "genome": "8-3-8",
+    "err": 0.012722,
+    "ok": true
+  },
+  {
+    "gflops": 73378.3,
+    "genome": "16-3-8",
+    "err": 0.012935,
+    "ok": true
+  },
+  {
+    "gflops": 73532.68,
+    "genome": "2-3-8",
+    "err": 0.008159,
+    "ok": true
+  },
+  {
+    "gflops": 70397.85,
+    "genome": "4-2-8",
+    "err": 0.01345,
+    "ok": true
+  },
+  {
+    "gflops": 88975.48,
+    "genome": "4-4-8",
+    "err": 0.01345,
+    "ok": true
+  },
+  {
+    "gflops": 55701.25,
+    "genome": "4-3-0",
+    "err": 0.01345,
+    "ok": true
+  },
+  {
+    "gflops": 108268.05,
+    "genome": "4-3-16",
+    "err": 0.01345,
+    "ok": true
+  }
+]

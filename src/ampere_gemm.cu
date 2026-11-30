@@ -23,9 +23,9 @@ constexpr int kWmmaM = 16;
 constexpr int kWmmaN = 16;
 constexpr int kWmmaK = 16;
 constexpr int kNumStages = 3;
-constexpr int kSmemPad = 8;
-constexpr int kSmemAStride = kBlockK + kSmemPad;  // 40 halfs
-constexpr int kSmemBStride = kBlockN + kSmemPad;  // 72 halfs
+constexpr int kSmemPad = 16;
+constexpr int kSmemAStride = kBlockK + kSmemPad;  // 48 halfs
+constexpr int kSmemBStride = kBlockN + kSmemPad;  // 80 halfs
 constexpr int kThreads = 256;
 constexpr int kPromoteIntervalTiles = 4;  // Promote every 128 K elements.
 
@@ -175,3 +175,5 @@ cudaError_t launch_gemm_fp16acc_promoted_sm86(const __half* A,
 }
 
 }  // namespace inkling2::kernels
+
+
