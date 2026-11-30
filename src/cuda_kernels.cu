@@ -39,6 +39,13 @@ __device__ __forceinline__ float decode_ue4m3(uint8_t b) {
     return ldexpf(static_cast<float>(8u + man), static_cast<int>(exp) - 10);
 }
 
+__device__ __forceinline__ float decode_e2m1(uint8_t code) {
+    // E2M1 magnitudes used by NVFP4; sign is bit 3.
+    constexpr float magnitudes[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    const float value = magnitudes[code & 0x07u];
+    return (code & 0x08u) ? -value : value;
+}
+
 // ============================================================================
 // 1. Blackwell sm_120a Native BF16 Tensor Core GEMM (64x64x32 SMEM + 2D Swizzle)
 // ============================================================================
@@ -374,6 +381,7 @@ kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
                            float* __restrict__ C,
                            float alpha_scale2,
                            int M, int N, int K) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
     constexpr int kBM = 64;
     constexpr int kBN = 64;
     constexpr int kBK = 128;
@@ -550,6 +558,30 @@ kernel_gemm_nvfp4_tc_sm120(const uint8_t* __restrict__ A_fp4,
             if (c_row1 < M && c_col1 < N) C[static_cast<size_t>(c_row1) * N + c_col1] = d[wi][wj][3] * alpha_scale2;
         }
     }
+#else
+    // sm_86 fallback: decode NVFP4 in registers and accumulate in FP32.
+    // Correctness path; Blackwell keeps the native block-scale MMA above.
+    const int linear = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) +
+                       static_cast<int>(threadIdx.x);
+    if (linear >= M * N) return;
+    const int row = linear / N;
+    const int col = linear - row * N;
+    const uint8_t* a_row = A_fp4 + static_cast<size_t>(row) * (K >> 1);
+    const uint8_t* b_row = B_fp4 + static_cast<size_t>(col) * (K >> 1);
+    const uint8_t* a_sf = A_sf + static_cast<size_t>(row) * (K >> 4);
+    const uint8_t* b_sf = B_sf + static_cast<size_t>(col) * (K >> 4);
+    float acc = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        const uint8_t apack = a_row[k >> 1];
+        const uint8_t bpack = b_row[k >> 1];
+        const uint8_t acode = (k & 1) ? (apack >> 4) : (apack & 0x0Fu);
+        const uint8_t bcode = (k & 1) ? (bpack >> 4) : (bpack & 0x0Fu);
+        const float av = decode_e2m1(acode) * decode_ue4m3(a_sf[k >> 4]);
+        const float bv = decode_e2m1(bcode) * decode_ue4m3(b_sf[k >> 4]);
+        acc = fmaf(av, bv, acc);
+    }
+    C[static_cast<size_t>(row) * N + col] = acc * alpha_scale2;
+#endif
 }
 
 // ============================================================================
@@ -859,6 +891,7 @@ __global__ void kernel_gemv_sf4_nvfp4(const uint8_t* __restrict__ w_blob,
         #pragma unroll
         for (int g = 0; g < 4; ++g) {
             const float4 xv = x4[g];
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
             const __nv_fp4x2_storage_t p0 = static_cast<__nv_fp4x2_storage_t>((packed64 >> (g * 16)) & 0xFFu);
             const __nv_fp4x2_storage_t p1 = static_cast<__nv_fp4x2_storage_t>((packed64 >> (g * 16 + 8)) & 0xFFu);
             const float2 w01 = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(p0, __NV_E2M1)));
@@ -867,6 +900,18 @@ __global__ void kernel_gemv_sf4_nvfp4(const uint8_t* __restrict__ w_blob,
             blk_sum = fmaf(w01.y, xv.y, blk_sum);
             blk_sum = fmaf(w23.x, xv.z, blk_sum);
             blk_sum = fmaf(w23.y, xv.w, blk_sum);
+#else
+            const uint64_t pair0 = (packed64 >> (g * 16)) & 0xFFu;
+            const uint64_t pair1 = (packed64 >> (g * 16 + 8)) & 0xFFu;
+            const float w0 = decode_e2m1(static_cast<uint8_t>(pair0 & 0x0Fu));
+            const float w1 = decode_e2m1(static_cast<uint8_t>(pair0 >> 4));
+            const float w2 = decode_e2m1(static_cast<uint8_t>(pair1 & 0x0Fu));
+            const float w3 = decode_e2m1(static_cast<uint8_t>(pair1 >> 4));
+            blk_sum = fmaf(w0, xv.x, blk_sum);
+            blk_sum = fmaf(w1, xv.y, blk_sum);
+            blk_sum = fmaf(w2, xv.z, blk_sum);
+            blk_sum = fmaf(w3, xv.w, blk_sum);
+#endif
         }
         acc = fmaf(blk_sum, sc, acc);
     }
@@ -887,8 +932,20 @@ __global__ void kernel_gemv_mx8(const uint8_t* matrix, const float* input, float
     for (int column = lane; column < width; column += 32) {
         const uint8_t exponent = scales[column / 32];
         const float scale = exponent == 255 ? 0.0f : ldexpf(1.0f, int(exponent) - 127);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
         const auto value = __nv_cvt_fp8_to_halfraw(matrix[start + column], __NV_E4M3);
         sum = fmaf(__half2float(__half(value)) * scale, input[column], sum);
+#else
+        const uint8_t raw = matrix[start + column];
+        const uint32_t exp_field = (raw >> 3) & 0x0Fu;
+        const uint32_t mantissa = raw & 0x07u;
+        const float decoded = exp_field == 0
+            ? ldexpf(static_cast<float>(mantissa), -9)
+            : (exp_field == 0x0Fu ? 0.0f
+                                  : ldexpf(static_cast<float>(8u + mantissa),
+                                           static_cast<int>(exp_field) - 10));
+        sum = fmaf(decoded * scale, input[column], sum);
+#endif
     }
     sum = warp_reduce_sum(sum);
     if (lane == 0) output[row] = sum;
@@ -1404,9 +1461,22 @@ void launch_gemm_nvfp4_tc_sm120(const uint8_t* A_fp4,
                                 float alpha_scale2,
                                 int M, int N, int K,
                                 cudaStream_t stream) {
-    const dim3 block(256);
-    const dim3 grid((N + 63) / 64, (M + 63) / 64);
-    kernel_gemm_nvfp4_tc_sm120<<<grid, block, 0, stream>>>(A_fp4, A_sf, B_fp4, B_sf, C, alpha_scale2, M, N, K);
+    int device = 0;
+    cudaGetDevice(&device);
+    int major = 0;
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (major >= 12) {
+        const dim3 block(256);
+        const dim3 grid((N + 63) / 64, (M + 63) / 64);
+        kernel_gemm_nvfp4_tc_sm120<<<grid, block, 0, stream>>>(
+            A_fp4, A_sf, B_fp4, B_sf, C, alpha_scale2, M, N, K);
+    } else {
+        const int threads = 256;
+        const int total = M * N;
+        const dim3 grid((total + threads - 1) / threads);
+        kernel_gemm_nvfp4_tc_sm120<<<grid, threads, 0, stream>>>(
+            A_fp4, A_sf, B_fp4, B_sf, C, alpha_scale2, M, N, K);
+    }
 }
 
 void launch_embed_q8_row_lookup(const uint8_t* embed_q8_row,

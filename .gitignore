@@ -1,6 +1,7 @@
 # Build artefacts & binaries
 /bin/
 /build/
+/build-*/
 *.exe
 *.obj
 *.o
