@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 # sm_120a keeps the native Blackwell Tensor Core paths; sm_86 builds the
 # software NVFP4 fallbacks so the engine also runs on RTX 3080-class GPUs.
 set(CMAKE_CUDA_ARCHITECTURES "86-real;120a-real")
-project(inkling2_cuda_engine VERSION 1.5.2 LANGUAGES CXX CUDA)
+project(inkling2_cuda_engine VERSION 1.5.3 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -42,8 +42,9 @@ set(core_sources
     src/cuda_kernels.cu
     src/engine.cpp
 )
-# Only the companion vocabulary kernel runs on sm_86. Keep the primary sm_120a ISA isolated.
-add_library(inkling2_ampere STATIC src/ampere_head.cu)
+# Only the companion vocabulary kernel and the verified full-rate GEMM run on sm_86.
+# Keep the primary sm_120a ISA isolated.
+add_library(inkling2_ampere STATIC src/ampere_head.cu src/ampere_gemm.cu)
 set_target_properties(inkling2_ampere PROPERTIES CUDA_ARCHITECTURES 86-real)
 target_compile_options(inkling2_ampere PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>")
 if(MSVC)
@@ -61,6 +62,8 @@ if(MSVC AND CMAKE_GENERATOR MATCHES "Ninja")
                  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rtx3080/cuda_runtime_utils.hpp")
     set_property(SOURCE src/ampere_head.cu APPEND PROPERTY OBJECT_DEPENDS
                  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rtx3080/warp_sum.cuh")
+    set_property(SOURCE src/ampere_gemm.cu APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/include/inkling2/ampere_gemm.hpp")
     set_property(SOURCE ${os_runtime} APPEND PROPERTY OBJECT_DEPENDS
                  "${CMAKE_CURRENT_SOURCE_DIR}/src/primary_cuda_device.hpp")
     set_property(SOURCE ${core_sources} src/ampere_head.cu src/main.cpp tests/test_engine.cpp APPEND
@@ -111,6 +114,8 @@ enable_testing()
 add_test(NAME inkling2_cuda_sm120a COMMAND inkling2-tests)
 add_test(NAME inkling2_companion_sm86 COMMAND inkling2-tests --ampere-head)
 set_tests_properties(inkling2_companion_sm86 PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "INKLING2_AMPERE_HEAD=1")
+add_test(NAME inkling2_ampere_gemm_sm86 COMMAND inkling2-tests --ampere-gemm)
+set_tests_properties(inkling2_ampere_gemm_sm86 PROPERTIES SKIP_RETURN_CODE 77)
 set(INKLING2_RELEASE_MODEL "" CACHE FILEPATH "Original SQ-10 fixture for the GPU release suite")
 if(INKLING2_RELEASE_MODEL)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)

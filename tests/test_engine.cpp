@@ -1,4 +1,5 @@
 #include "inkling2/ampere_head.hpp"
+#include "inkling2/ampere_gemm.hpp"
 #include "../third_party/rtx3080/cuda_runtime_utils.hpp"
 #include <limits>
 #include "inkling2/lora_adapter.hpp"
@@ -900,8 +901,109 @@ static int test_ampere_vocabulary() {
     int after = -1;
     return cudaGetDevice(&after) == cudaSuccess && after == primary ? 0 : 1;
 }
+static int test_ampere_gemm() {
+    inkling2::OsRuntime os;
+    if (!os.initialize()) {
+        IK_LOG_ERROR("Test", "Ampere GEMM: OsRuntime init failed");
+        return 1;
+    }
+    int primary = -1, count = 0;
+    if (cudaGetDevice(&primary) != cudaSuccess || cudaGetDeviceCount(&count) != cudaSuccess) {
+        IK_LOG_ERROR("Test", "Ampere GEMM: CUDA enumeration failed");
+        return 1;
+    }
+    int companion = -1;
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) {
+            IK_LOG_ERROR("Test", "Ampere GEMM: device properties failed for ordinal=", i);
+            return 1;
+        }
+        if (i != primary && prop.major == 8 && prop.minor == 6) {
+            companion = i;
+            break;
+        }
+    }
+    if (companion < 0) return 77;
+    IK_LOG_INFO("Test", "Ampere GEMM: companion CUDA ordinal=", companion, " primary=", primary);
+
+    struct DeviceScope {
+        int previous;
+        explicit DeviceScope(int next) {
+            (void)cudaGetDevice(&previous);
+            (void)cudaSetDevice(next);
+        }
+        ~DeviceScope() { (void)cudaSetDevice(previous); }
+    } scope(companion);
+
+    constexpr int M = 64, N = 64, K = 1024;
+    std::vector<__half> hA(static_cast<size_t>(M) * K), hB(static_cast<size_t>(N) * K);
+    std::vector<float> hC(static_cast<size_t>(M) * N, 0.0f),
+        hRef(static_cast<size_t>(M) * N, 0.0f);
+    for (size_t i = 0; i < hA.size(); ++i) {
+        // 0.1 is not exactly representable in FP16, so these inputs exercise
+        // the periodic FP16 -> FP32 promotion rather than exact accumulation.
+        hA[i] = __float2half(static_cast<float>(static_cast<int>(i % 17) - 8) * 0.1f);
+        hB[i] = __float2half(static_cast<float>(static_cast<int>(i % 13) - 6) * 0.1f);
+    }
+    for (int m = 0; m < M; ++m) {
+        for (int n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (int k = 0; k < K; ++k) {
+                acc += static_cast<double>(__half2float(hA[static_cast<size_t>(m) * K + k])) *
+                       static_cast<double>(__half2float(hB[static_cast<size_t>(k) * N + n]));
+            }
+            hRef[static_cast<size_t>(m) * N + n] = static_cast<float>(acc);
+        }
+    }
+
+    rtx3080::CudaStream stream;
+    rtx3080::DeviceBuffer<__half> dA(hA.size()), dB(hB.size());
+    rtx3080::DeviceBuffer<float> dC(hC.size());
+    dA.copy_from_host(hA.data(), hA.size(), stream.get());
+    dB.copy_from_host(hB.data(), hB.size(), stream.get());
+
+    if (inkling2::kernels::launch_gemm_fp16acc_promoted_sm86(
+            nullptr, dB.data(), dC.data(), M, N, K, stream.get()) != cudaErrorInvalidValue) {
+        IK_LOG_ERROR("Test", "Ampere GEMM: null pointer was not rejected");
+        return 1;
+    }
+    if (inkling2::kernels::launch_gemm_fp16acc_promoted_sm86(
+            dA.data(), dB.data(), dC.data(), M + 1, N, K, stream.get()) != cudaErrorInvalidValue) {
+        IK_LOG_ERROR("Test", "Ampere GEMM: unsupported shape was not rejected");
+        return 1;
+    }
+    const cudaError_t launch_status = inkling2::kernels::launch_gemm_fp16acc_promoted_sm86(
+        dA.data(), dB.data(), dC.data(), M, N, K, stream.get());
+    if (launch_status != cudaSuccess) {
+        IK_LOG_ERROR("Test", "Ampere GEMM: launch failed: ", cudaGetErrorString(launch_status));
+        return 1;
+    }
+    dC.copy_to_host(hC.data(), hC.size(), stream.get());
+    const cudaError_t sync_status = cudaStreamSynchronize(stream.get());
+    if (sync_status != cudaSuccess) {
+        IK_LOG_ERROR("Test", "Ampere GEMM: sync failed: ", cudaGetErrorString(sync_status));
+        return 1;
+    }
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < hC.size(); ++i) {
+        max_err = std::max(max_err, std::fabs(hC[i] - hRef[i]));
+        // FP16 inner accumulation rounds each partial sum; allow a relative
+        // tolerance that still rejects any wrong tile or layout mapping.
+        if (std::fabs(hC[i] - hRef[i]) > 0.05f * (1.0f + std::fabs(hRef[i]))) {
+            IK_LOG_ERROR("Test", "Ampere GEMM: mismatch at ", i, " got=", hC[i],
+                         " expected=", hRef[i]);
+            return 1;
+        }
+    }
+    IK_LOG_INFO("Test", "Ampere sm_86 FP16-acc promoted GEMM max_abs_err=", max_err);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--ampere-head") return test_ampere_vocabulary();
+    if (argc == 2 && std::string(argv[1]) == "--ampere-gemm") return test_ampere_gemm();
     if (argc == 3 && std::string_view(argv[1]) == "--sq10-directory") {
         return test_sq10_expert_directory(argv[2]) ? 0 : 1;
     }

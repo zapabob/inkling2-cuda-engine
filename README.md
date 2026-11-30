@@ -1,12 +1,21 @@
-# Inkling2 CUDA Engine 1.5.2
+# Inkling2 CUDA Engine 1.5.3
 
-A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits on Blackwell `sm_120a` and places routed experts across GPU memory, pinned host RAM and storage. The Windows desktop and its Hermes integration use this runtime.
+A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits across a two-GPU workstation: a Blackwell `sm_120a` RTX 5060 Ti runs the transformer, and an Ampere `sm_86` RTX 3080 can run the BF16 vocabulary projection. Routed experts are placed across GPU memory, pinned host RAM and storage.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.2) · [Matching Inkling2 Desktop and installation instructions](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.2)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.3) · [Compatible Inkling2 Desktop 1.5.2](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.2)
+
+## Supported GPUs
+
+| GPU | Compute capability | Role |
+| --- | --- | --- |
+| RTX 5060 Ti 16 GB | `sm_120a` (Blackwell) | Primary device: transformer, KV cache, native BF16/INT8/NVFP4 Tensor Core kernels |
+| RTX 3080 10 GB | `sm_86` (Ampere) | Companion device: BF16 vocabulary projection; software NVFP4/FP8 fallbacks for standalone use |
+
+Device discovery prefers Blackwell, then the largest supported device. A single RTX 3080 can run the engine on its own through the software fallbacks. `INKLING2_AMPERE_HEAD=0` disables the companion head. The build contains both `sm_86` and `sm_120a` device code.
 
 ## Resident CHiPS prompt processing
 
-The desktop measured the following medians over three repeats per build with a single 131,072-capacity worker per build. The same 29-token `2 + 2` request returned `4` in one output token in all six trials. The RTX 5060 Ti 16 GB ran the transformer, and the RTX 3080 10 GB ran the BF16 output projection. Model, temperature (zero), output limit (eight), and expert placement matched across builds.
+The desktop measured the following medians over three repeats per build with a single 131,072-capacity worker per build. The same 29-token `2 + 2` request returned `4` in one output token in all six trials. The RTX 5060 Ti ran the transformer, and the RTX 3080 ran the BF16 output projection. Model, temperature (zero), output limit (eight), and expert placement matched across builds.
 
 | Per repeated request | 1.5.0 | Resident prefix update in 1.5.1 |
 | --- | ---: | ---: |
@@ -39,7 +48,7 @@ Through the installed Windows desktop at 131,072 context, one cold run per build
 
 ## Run a model
 
-Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zstandard DLLs alongside the executable. Supply an original SC117 model locally. The desktop includes the tokenizer and formats requests using the model's own conversation template.
+Extract the Windows ZIP into the desktop's `bin` directory. Keep `cudart64_13.dll` and `libzstd.dll` alongside the executable. Supply an original SC117 model locally. The desktop includes the tokenizer and formats requests using the model's own conversation template.
 
 ```powershell
 ./bin/inkling2-engine.exe --version
@@ -47,7 +56,7 @@ Extract the engine ZIP into the desktop's `bin` directory. Keep its CUDA and Zst
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.5.2`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.5.3`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
@@ -60,7 +69,7 @@ The resident Windows desktop gives SQ-15 expert cache limits of 6,144 MiB VRAM a
 Inkling2 Desktop 1.5.2 leaves the worker unloaded on Windows sign-in and loads it on demand through its loopback bridge. USB scratch is opt-in when launching the Windows console with `-UseUsbCache`. For standalone engine processes, pass a USB scratch directory explicitly through the environment variable below.
 
 | Setting | Effect |
-|---|---|
+| --- | --- |
 | `INKLING2_SQ15_EXPERT_VRAM_MIB`, `INKLING2_SQ15_EXPERT_RAM_MIB` | Per-model caps for SQ-15. |
 | `INKLING2_EXPERT_VRAM_MIB`, `INKLING2_EXPERT_RAM_MIB` | General expert limits. Explicit caller limits take precedence over desktop defaults. |
 | `INKLING2_SQ15_CACHED_READS` | Set to `1` for Windows file-cache reads of nonresident SQ-15 experts, or `0` for direct reads. |
@@ -72,14 +81,14 @@ Inkling2 Desktop 1.5.2 leaves the worker unloaded on Windows sign-in and loads i
 | `INKLING2_SQV2_20_CUDA_GRAPHS`, `INKLING2_SQV2_20_BF16_TENSOR_CORES` | Set either to `1` to replay attention projection graphs or run BF16 attention projections on Tensor Cores. BF16 activations use high and residual components with FP32 accumulation. The standalone engine defaults to off. |
 | `INKLING2_SQV2_20_CACHED_READS` | Set to `1` on Windows to allow the file cache to serve experts that exceed both memory tiers. |
 
-The runtime stages BF16, INT8 and NVFP4 matrix tiles in shared memory, vectorizes supported decode projections and orders cold reads by file offset. The kernel library also exposes tiled octonion and triality GEMMs for callers with compatible shapes. Native SC117 generation uses the model's original weights and operators. Request logs include input and output tokens, prefill and decode times, expert hits and time spent reading the original file.
+The runtime stages BF16, INT8 and NVFP4 matrix tiles in shared memory, vectorizes supported decode projections and orders cold reads by file offset. The kernel library exposes tiled octonion and triality GEMMs for callers with compatible shapes. The sm_86-only library additionally exposes `inkling2::kernels::launch_gemm_fp16acc_promoted_sm86`, a full-rate GeForce FP16-accumulate GEMM that promotes partial sums to FP32 every 128 K elements. It requires M and N divisible by 64 and K divisible by 32, with `B` stored row-major as `[K, N]`. Native SC117 generation keeps the model's original weights and operators; adding this primitive does not change inference numerics. Request logs include input and output tokens, prefill and decode times, expert hits and time spent reading the original file.
 
 ## Native LoRA adapters
 
 Start `serve-token-ids MODEL --context 4096` and send `warmup` before activating an adapter. The resident protocol accepts the following commands, with a literal tab between fields.
 
 | Fields | Result |
-|---|---|
+| --- | --- |
 | `adapter`, `load`, local file path | Stage a validated IKLORA1 file. |
 | `adapter`, `activate` | Match the loaded model dimension and upload the candidate to the GPU. |
 | `adapter`, `status` | Inspect staged, active and device-ready status. |
@@ -95,14 +104,14 @@ Send `warmup` on a line to preload a resident worker. For generation, send the o
 
 ## Build and qualification
 
-Use CMake 3.28 or newer, Ninja, a C++20 compiler and CUDA Toolkit 13.5. Windows builds use x64 Visual Studio Developer PowerShell. Linux builds require OpenSSL 3 and liburing development packages. Both platforms need the Zstandard runtime for model loading.
+Use CMake 3.28 or newer, Ninja, a C++20 compiler and CUDA Toolkit 13.5. Windows builds use x64 Visual Studio Developer PowerShell. Linux builds require OpenSSL 3 and liburing development packages. Both platforms need the Zstandard runtime for model loading. The CUDA toolkit must be 13.5 exactly; the build rejects other versions.
 
 ```sh
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DINKLING2_RELEASE_MODEL=/path/to/SQ-10.strata
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCUDAToolkit_ROOT=/usr/local/cuda-13.5
 cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure --no-tests=error
 ```
 
-CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.5.1/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
+CI compiles the Linux CUDA sources and checks the token protocol. Paired Windows qualification additionally runs CUDA numerics and real-model generation on SQ-10, SQ-15 and SQ-20. Short arithmetic, constrained tokens, sequence reset and 131,072-position context checks are covered. The sm_86 suite includes the companion vocabulary projection and the promoted FP16 GEMM accuracy test; it skips when no Ampere device is visible. Full-window recall and end-to-end performance depend on the workload. See the [paired release procedure](https://github.com/zapabob/inkling2-os/blob/v1.5.1/README.md#publishing-a-windows-pair) and the [Strata reference implementation](https://github.com/zapabob/Strata/tree/c99ade621e1b6852a8abab8316d88b9c9f0bca16/engine/src/inkling2).
 
-The companion uses the MIT-licensed CUDA device-buffer and stream helpers and warp reduction from [rtx3080-cuda135-kernels](https://github.com/zapabob/rtx3080-cuda135-kernels/tree/13c077106166a89f92adc3a19916a05bb6579c97). The BF16 projection reads the original CHiPS weights. Pinned host buffers transfer activations and logits on systems without peer access.
+The companion uses the MIT-licensed CUDA device-buffer and stream helpers and warp reduction from [rtx3080-cuda135-kernels](https://github.com/zapabob/rtx3080-cuda135-kernels/tree/13c077106166a89f92adc3a19916a05bb6579c97). The full-rate FP16-accumulate GEMM was ported from the same repository. The BF16 projection reads the original CHiPS weights. Pinned host buffers transfer activations and logits on systems without peer access.
