@@ -1,8 +1,12 @@
-# Inkling2 CUDA Engine 1.5.4
+# Inkling2 CUDA Engine 1.5.5
 
 A C++20 and CUDA 13.5 inference runtime for SC117 Inkling-2-Mini SQ-10, SQ-15 and SQ-20 in Strata v1.1 format. It evaluates 48 logical layer visits across a two-GPU workstation: a Blackwell `sm_120a` RTX 5060 Ti runs the transformer, and an Ampere `sm_86` RTX 3080 can run the BF16 vocabulary projection. Routed experts are placed across GPU memory, pinned host RAM and storage.
 
-[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.4) · [Compatible Inkling2 Desktop 1.5.4](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.4)
+[Windows engine ZIP and checksum](https://github.com/zapabob/inkling2-cuda-engine/releases/tag/v1.5.5) · [Compatible Inkling2 Desktop 1.5.5](https://github.com/zapabob/inkling2-os/releases/tag/v1.5.5)
+
+## What changed in 1.5.5
+
+This runtime is the CUDA half of the Inkling2 Desktop 1.5.5 pair. It keeps the dual-GPU `sm_120a` + `sm_86` build from 1.5.3 and the wider Ampere GEMM shared-memory padding from 1.5.4. No model numerics changed in 1.5.5; the paired desktop adds native reasoning display and VRAM-release handling. Both GPUs are qualified by the sm_86 companion numerics test and the sm_120a suite.
 
 ## Performance in 1.5.4
 
@@ -64,7 +68,7 @@ Extract the Windows ZIP into the desktop's `bin` directory. Keep `cudart64_13.dl
 ./bin/inkling2-engine.exe bench 'C:/Models/SC117/model.strata' 16
 ```
 
-`--version` prints `1.5.4`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
+`--version` prints `1.5.5`. The decode benchmark reports token rate and expert hits. `bench-tc` measures matrix kernels on synthetic inputs. `bench-replay` uses a fixed sequence of token IDs for comparisons. End-to-end tool latency also includes input processing, storage reads and the client's second model turn.
 
 ## Memory and CUDA
 
